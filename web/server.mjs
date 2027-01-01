@@ -128,6 +128,87 @@ function countWorktrees() {
   return fs.readdirSync(WORKTREES_DIR).length;
 }
 
+function issueLinks(issueKey) {
+  const m = String(issueKey || "").match(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/);
+  if (!m) return { ownerRepo: null, number: null, repoUrl: null, issueUrl: null };
+  return {
+    ownerRepo: m[1],
+    number: parseInt(m[2], 10),
+    repoUrl: `https://github.com/${m[1]}`,
+    issueUrl: `https://github.com/${m[1]}/issues/${m[2]}`,
+  };
+}
+
+function buildPipeline(checkpoint, ledger, job) {
+  const running = [];
+  if (checkpoint?.active && checkpoint?.currentIssue?.issue) {
+    const ci = checkpoint.currentIssue;
+    const links = issueLinks(ci.issue);
+    running.push({
+      issue: ci.issue,
+      ownerRepo: ci.ownerRepo || links.ownerRepo,
+      number: ci.number || links.number,
+      title: ci.title || ci.notes || "In progress",
+      repoUrl: links.repoUrl,
+      issueUrl: ci.url || links.issueUrl,
+      phase: checkpoint.phase || "investigating",
+      branch: ci.branch || null,
+      worktree: ci.worktree || null,
+      stage1Score: ci.stage1Score ?? null,
+      stage2Score: ci.stage2Score ?? null,
+      reproConfirmedFailed: Boolean(ci.reproConfirmedFailed),
+      prUrl: ci.prUrl || null,
+      updatedAt: ci.updatedAt || checkpoint.updatedAt || null,
+      jobRunning: Boolean(job?.running),
+    });
+  }
+  const upcoming = (Array.isArray(checkpoint?.shortlist) ? checkpoint.shortlist : []).map(
+    (item, idx) => {
+      const key = item.issue || `${item.ownerRepo}#${item.number}`;
+      const links = issueLinks(key);
+      return {
+        rank: idx + 1,
+        issue: key,
+        ownerRepo: item.ownerRepo || links.ownerRepo,
+        number: item.number || links.number,
+        title: item.title || "(untitled)",
+        repoUrl: links.repoUrl,
+        issueUrl: item.url || links.issueUrl,
+        labels: item.labels || [],
+        commentsCount: item.commentsCount ?? 0,
+        warnings: item.warnings || [],
+      };
+    }
+  );
+  const completed = Object.entries(ledger?.issues || {})
+    .map(([issueKey, val]) => {
+      const links = issueLinks(issueKey);
+      return {
+        issue: issueKey,
+        ownerRepo: val.ownerRepo || links.ownerRepo,
+        number: val.number || links.number,
+        title: val.title || null,
+        repoUrl: val.repoUrl || links.repoUrl,
+        issueUrl: val.issueUrl || links.issueUrl,
+        prUrl: val.prUrl || null,
+        status: val.status,
+        stage: val.stage,
+        confidence: val.confidence,
+        reason: val.reason,
+        attempts: val.attempts || 1,
+        updatedAt: val.updatedAt || null,
+      };
+    })
+    .sort((a, b) => {
+      // Put opened Draft PRs at top, then newest first
+      if ((a.status === "draft_pr_opened") !== (b.status === "draft_pr_opened")) {
+        return a.status === "draft_pr_opened" ? -1 : 1;
+      }
+      return Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0);
+    });
+  return { running, upcoming, completed };
+}
+
 function getFullState() {
   let status = null;
   let statusError = null;
@@ -137,14 +218,16 @@ function getFullState() {
     statusError = err.message;
   }
   const cfg = readJsonSafe(CONFIG_PATH, {});
+  const checkpoint = readJsonSafe(CHECKPOINT_PATH, {});
+  const ledger = readJsonSafe(LEDGER_PATH, { issues: {}, repoCooldowns: {}, prHistory: [] });
   return {
     rootDir: ROOT_DIR,
     host: `http://${HOST}:${PORT}`,
     status,
     statusError,
     config: cfg,
-    checkpoint: readJsonSafe(CHECKPOINT_PATH, {}),
-    ledger: readJsonSafe(LEDGER_PATH, { issues: {}, repoCooldowns: {}, prHistory: [] }),
+    checkpoint,
+    ledger,
     memory: readJsonSafe(MEMORY_PATH, {
       lessons: [],
       repoProfiles: {},
@@ -153,6 +236,7 @@ function getFullState() {
       tuningHistory: [],
       upgrades: [],
     }),
+    pipeline: buildPipeline(checkpoint, ledger, jobState),
     runs: listRuns(),
     worktreeCount: countWorktrees(),
     runPrompt: RUN_PROMPT_BASE(cfg),

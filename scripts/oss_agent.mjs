@@ -169,7 +169,7 @@ const DOCS_ONLY_TITLE_REGEX =
   /^\s*(?:docs?(?:\([^)]*\))?:|document\s+|readme:|update\s+(?:readme|docs|documentation)|add\s+(?:docs|documentation|an?\s+example\s+for)|show\s+.*readme|translate\b|translation\b)/i;
 
 const AI_BAN_PATTERNS = [
-  /\b(?:no|ban(?:ned|ning)?|prohibit(?:ed|s)?|forbid(?:den|s)?|disallow(?:ed|s)?|do not (?:accept|allow|submit|open|use)|don't (?:accept|allow|submit|open|use)|reject(?:ed|s)?)\b[^.\n]{0,45}\b(?:ai|llm|llms|chatgpt|claude|copilot|gemini|generative ai|ai[- ]generated|ai[- ]assisted|machine[- ]generated)\b[^.\n]{0,30}\b(?:prs?|pull requests?|contributions?|patches?|submissions?|code)?/i,
+  /\b(?:no|ban(?:ned|ning)?|prohibit(?:ed|s)?|forbid(?:den|s)?|disallow(?:ed|s)?|do not (?:accept|allow|submit|open|use)|don't (?:accept|allow|submit|open|use)|reject(?:ed|s)?)\b[^.\n]{0,45}\b(?:ai|llm|llms|chatgpt|claude|copilot|gemini|generative ai|ai[- ]generated|ai[- ]assisted|machine[- ]generated)\b(?![- ]?session\b|\s+`?(?:co-authored-by|trailer|session)\b|\s+(?:trailers?|attribution|footers?)\b)[^.\n]{0,30}\b(?:prs?|pull requests?|contributions?|patches?|submissions?|code)?/i,
   /\b(?:ai|llm|ai[- ]generated|generative ai)\b[^.\n]{0,35}\b(?:is|are)\s+(?:not allowed|prohibited|banned|forbidden|discouraged|unwelcome)\b/i,
 ];
 
@@ -374,6 +374,8 @@ function detectToolchains() {
     uv: commandExists("uv"),
     node: commandExists("node"),
     npm: commandExists("npm"),
+    pnpm: commandExists("pnpm"),
+    yarn: commandExists("yarn"),
     go: commandExists("go"),
     cargo: commandExists("cargo"),
     rustc: commandExists("rustc"),
@@ -1367,6 +1369,7 @@ function cmdRecord(args) {
   const confidence = parseInt(args.confidence || "0", 10);
   const reason = String(args.reason || "").trim();
   const prUrl = args["pr-url"] ? String(args["pr-url"]).trim() : null;
+  const title = args.title ? String(args.title).trim() : null;
 
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+$/.test(issueKey)) {
     throw new Error(
@@ -1389,7 +1392,7 @@ function cmdRecord(args) {
   const { ledgerPath } = getPaths(stateDir);
   const ledger = loadLedger(stateDir);
   const nowIso = new Date().toISOString();
-  const ownerRepo = issueKey.split("#")[0];
+  const [ownerRepo, numStr] = issueKey.split("#");
   const prev = ledger.issues[issueKey];
 
   ledger.issues[issueKey] = {
@@ -1397,6 +1400,11 @@ function cmdRecord(args) {
     stage: Number.isFinite(stage) ? stage : 1,
     confidence: Number.isFinite(confidence) ? confidence : 0,
     reason,
+    title: title || prev?.title || null,
+    ownerRepo,
+    number: parseInt(numStr, 10),
+    issueUrl: `https://github.com/${ownerRepo}/issues/${numStr}`,
+    repoUrl: `https://github.com/${ownerRepo}`,
     prUrl: prUrl || prev?.prUrl || null,
     attempts: (prev?.attempts || 0) + 1,
     firstSeenAt: prev?.firstSeenAt || nowIso,

@@ -189,6 +189,7 @@
         </div>
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <a id="profile-pill" class="pill" href="https://github.com/dontknowtoknown-creator" target="_blank" rel="noreferrer" style="text-decoration:none;color:var(--text);">@dontknowtoknown-creator</a>
         <span class="pill" id="status-pill"><span class="dot"></span><span id="status-text">CONNECTING</span></span>
         <span class="pill" id="job-pill" style="display:none;"><span class="dot"></span><span id="job-text"></span></span>
       </div>
@@ -234,6 +235,7 @@
 
     <div class="tabs">
       <button class="tab active" data-tab="overview">Overview &amp; Console</button>
+      <button class="tab" data-tab="pipeline">Issue Pipeline</button>
       <button class="tab" data-tab="config">Configuration</button>
       <button class="tab" data-tab="ledger">Issue Ledger</button>
       <button class="tab" data-tab="learning">Learning &amp; Upgrades</button>
@@ -264,6 +266,40 @@
           <div class="card">
             <h3 class="section-title">Repo Cooldowns</h3>
             <div id="cooldowns" class="muted" style="font-size:12.5px;">None active.</div>
+          </div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:14px;">
+        <div class="section-title">
+          <span>Active &amp; Upcoming Issues</span>
+          <span class="muted" id="ov-pipe-summary" style="font-size:12px;font-weight:400;"></span>
+        </div>
+        <div id="ov-pipeline"></div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-pipeline">
+      <div style="display:flex;flex-direction:column;gap:14px;">
+        <div class="card">
+          <h3 class="section-title">Running Now <span class="muted" id="pipe-run-count" style="font-size:12px;font-weight:400;"></span></h3>
+          <div id="pipe-running"></div>
+        </div>
+        <div class="card">
+          <h3 class="section-title">Upcoming Queue (Shortlist) <span class="muted" id="pipe-up-count" style="font-size:12px;font-weight:400;"></span></h3>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead><tr><th>#</th><th>Issue &amp; Title</th><th>Repository</th><th>Labels</th><th>Comments</th></tr></thead>
+              <tbody id="pipe-upcoming"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h3 class="section-title">Completed &amp; History <span class="muted" id="pipe-done-count" style="font-size:12px;font-weight:400;"></span></h3>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead><tr><th>Issue</th><th>Repository</th><th>Status / PR</th><th>Score</th><th>Reason</th><th>Updated</th></tr></thead>
+              <tbody id="pipe-completed"></tbody>
+            </table>
           </div>
         </div>
       </div>
@@ -542,7 +578,7 @@
           ? ' <a href="' + escapeHtml(e.prUrl) + '" target="_blank" rel="noreferrer">[PR]</a>'
           : "";
         return '<tr>' +
-          '<td style="font-family:var(--mono);">' + escapeHtml(e.issue) + pr + '</td>' +
+          '<td style="font-family:var(--mono);"><a href="' + escapeHtml(e.issueUrl || ("https://github.com/" + (e.issue || "").replace("#", "/issues/"))) + '" target="_blank" rel="noreferrer">' + escapeHtml(e.issue) + '</a>' + pr + '</td>' +
           '<td><span class="pill ' + cls + '" style="padding:3px 9px;font-size:11px;">' + escapeHtml(e.status) + '</span></td>' +
           '<td>' + escapeHtml(e.stage) + '</td>' +
           '<td>' + escapeHtml(e.confidence) + '/100</td>' +
@@ -566,6 +602,72 @@
       } catch (err) {
         $("report-view").textContent = "Error: " + err.message;
       }
+    }
+
+    function renderPipeline() {
+      const p = state?.pipeline || { running: [], upcoming: [], completed: [] };
+      const running = p.running || [];
+      const upcoming = p.upcoming || [];
+      const completed = p.completed || [];
+
+      $("pipe-run-count").textContent = running.length + " active";
+      $("pipe-up-count").textContent = upcoming.length + " queued";
+      $("pipe-done-count").textContent = completed.length + " recorded";
+      $("ov-pipe-summary").textContent = running.length + " running · " + upcoming.length + " upcoming · " + completed.length + " completed";
+
+      const renderRunningCard = (r) =>
+        '<div style="padding:10px 12px;border:1px solid rgba(91,140,255,.35);background:var(--accent-soft);border-radius:10px;margin-bottom:8px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+        '<div><strong style="font-family:var(--mono);"><a href="' + escapeHtml(r.issueUrl) + '" target="_blank" rel="noreferrer">' + escapeHtml(r.issue) + '</a></strong> — ' + escapeHtml(r.title) + '</div>' +
+        '<span class="pill accent" style="padding:3px 9px;font-size:11px;">' + escapeHtml(r.phase) + '</span></div>' +
+        '<div class="muted" style="font-size:12px;margin-top:5px;font-family:var(--mono);">Repo: <a href="' + escapeHtml(r.repoUrl) + '" target="_blank" rel="noreferrer">' + escapeHtml(r.ownerRepo) + '</a>' +
+        (r.branch ? ' · branch=' + escapeHtml(r.branch) : '') +
+        (r.stage1Score !== null ? ' · S1=' + escapeHtml(r.stage1Score) : '') +
+        (r.stage2Score !== null ? ' · S2=' + escapeHtml(r.stage2Score) : '') +
+        (r.reproConfirmedFailed ? ' · repro✓' : '') + '</div></div>';
+
+      $("pipe-running").innerHTML = running.length
+        ? running.map(renderRunningCard).join("")
+        : '<div class="muted" style="font-size:12.5px;">Nothing running right now. Click <strong>Scan Issues (Live)</strong> or run the agent to queue issues.</div>';
+
+      $("pipe-upcoming").innerHTML = upcoming.length
+        ? upcoming.map((u) =>
+            '<tr><td>' + u.rank + '</td>' +
+            '<td><a style="font-family:var(--mono);" href="' + escapeHtml(u.issueUrl) + '" target="_blank" rel="noreferrer">' + escapeHtml(u.issue) + '</a><div style="font-size:12px;margin-top:2px;">' + escapeHtml(u.title) + '</div></td>' +
+            '<td style="font-family:var(--mono);"><a href="' + escapeHtml(u.repoUrl) + '" target="_blank" rel="noreferrer">' + escapeHtml(u.ownerRepo) + '</a></td>' +
+            '<td>' + (u.labels || []).map((l) => '<span class="chip" style="margin-right:4px;">' + escapeHtml(l) + '</span>').join("") + '</td>' +
+            '<td>' + (u.commentsCount ?? 0) + '</td></tr>'
+          ).join("")
+        : '<tr><td colspan="5" class="muted">Shortlist is empty. Click <strong>Scan Issues (Live)</strong> to discover upcoming issues.</td></tr>';
+
+      $("pipe-completed").innerHTML = completed.length
+        ? completed.map((c) => {
+            const cls = c.status === "draft_pr_opened" ? "ok" : c.status === "failed" ? "danger" : "warn";
+            const prLink = c.prUrl ? ' <a href="' + escapeHtml(c.prUrl) + '" target="_blank" rel="noreferrer">[Draft PR]</a>' : "";
+            return '<tr>' +
+              '<td><a style="font-family:var(--mono);" href="' + escapeHtml(c.issueUrl) + '" target="_blank" rel="noreferrer">' + escapeHtml(c.issue) + '</a>' + (c.title ? '<div class="muted" style="font-size:11.5px;">' + escapeHtml(c.title) + '</div>' : '') + '</td>' +
+              '<td style="font-family:var(--mono);"><a href="' + escapeHtml(c.repoUrl) + '" target="_blank" rel="noreferrer">' + escapeHtml(c.ownerRepo) + '</a></td>' +
+              '<td><span class="pill ' + cls + '" style="padding:3px 9px;font-size:11px;">' + escapeHtml(c.status) + '</span>' + prLink + '</td>' +
+              '<td>S' + escapeHtml(c.stage) + ' · ' + escapeHtml(c.confidence) + '/100</td>' +
+              '<td>' + escapeHtml(c.reason) + '</td>' +
+              '<td class="muted" style="font-family:var(--mono);font-size:11px;">' + escapeHtml((c.updatedAt || "").slice(0, 16).replace("T", " ")) + '</td></tr>';
+          }).join("")
+        : '<tr><td colspan="6" class="muted">No completed issues yet.</td></tr>';
+
+      // Compact Overview summary
+      const ovParts = [];
+      if (running.length) ovParts.push(running.map(renderRunningCard).join(""));
+      if (upcoming.length) {
+        ovParts.push('<div style="margin-top:6px;font-size:12.5px;"><strong>Next up:</strong> ' +
+          upcoming.slice(0, 3).map((u) => '<a style="font-family:var(--mono);margin-right:10px;" href="' + escapeHtml(u.issueUrl) + '" target="_blank" rel="noreferrer">' + escapeHtml(u.issue) + '</a>').join("") +
+          '</div>');
+      }
+      if (!ovParts.length && completed.length) {
+        ovParts.push('<div style="font-size:12.5px;"><strong>Latest completed:</strong> ' +
+          completed.slice(0, 5).map((c) => '<a style="font-family:var(--mono);margin-right:10px;" href="' + escapeHtml(c.issueUrl) + '" target="_blank" rel="noreferrer">' + escapeHtml(c.issue) + '</a>').join("") +
+          '<span class="muted"> — open the <strong>Issue Pipeline</strong> tab for full details &amp; repo links.</span></div>');
+      }
+      $("ov-pipeline").innerHTML = ovParts.length ? ovParts.join("") : '<span class="muted" style="font-size:12.5px;">No issues yet.</span>';
     }
 
     function renderLearning() {
@@ -652,6 +754,17 @@
       const job = state.job || {};
       const cp = state.checkpoint || {};
 
+      // Top profile badge
+      const ghAcct = (cfg.githubAccount || "").trim();
+      const pp = $("profile-pill");
+      if (ghAcct) {
+        pp.textContent = "@" + ghAcct;
+        pp.href = "https://github.com/" + encodeURIComponent(ghAcct);
+        pp.style.display = "inline-flex";
+      } else {
+        pp.style.display = "none";
+      }
+
       // Top status pill
       const pill = $("status-pill");
       const stText = $("status-text");
@@ -722,6 +835,7 @@
         : '<span class="muted">No repositories on cooldown.</span>';
 
       fillConfigForm(cfg);
+      renderPipeline();
       renderLedger();
       renderLearning();
       renderRuns();
