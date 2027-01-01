@@ -46,5 +46,6 @@
   "paused": false,
   "gitAuthorName": "",
   "gitAuthorEmail": "",
+  "githubAccount": "",
   "disclosureFooter": "Disclosure: This Draft PR was prepared with automated AI assistance after verifying a reproduction test and relevant local tests. Please review carefully and feel free to close if it does not match project preferences."
 }

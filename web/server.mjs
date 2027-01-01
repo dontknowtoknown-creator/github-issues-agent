@@ -40,11 +40,18 @@ const HOST = "127.0.0.1";
 const PORT = Math.max(1024, Math.min(65535, parseInt(process.env.PORT || "4747", 10) || 4747));
 const CSRF_TOKEN = crypto.randomBytes(24).toString("hex");
 
-const RUN_PROMPT = [
-  `Read and follow ${ROOT_DIR}\\SKILL.md and ${ROOT_DIR}\\references\\confidence-rubric.md.`,
-  `Always run Step 0 (node "${SCRIPT_PATH}" checkpoint-show) first and resume exactly where the previous run left off.`,
-  `Invoke ${GH_CMD} directly for GitHub reads/writes, never mix gh.cmd and git on the same shell line, keep tests sandboxed, respect repository AI/assignment policies, enforce Stage 1 >= 80 and Stage 2 >= 90 with failing-before/passing-after repro tests and clean audit-diff, open Draft PRs only (--draft, Refs #<num>, transparent AI disclosure) within budget and when check-git-identity is valid, persist checkpoint updates at every phase, and save the dated report under ${RUNS_DIR}\\.`,
-].join(" ");
+const RUN_PROMPT_BASE = (cfg) => {
+  const acct = cfg?.githubAccount ? String(cfg.githubAccount).trim() : "";
+  const acctLine = acct
+    ? `Always set $env:AGY_ACCOUNT = "${acct}" before every ${GH_CMD} call.`
+    : `Invoke ${GH_CMD} directly for GitHub reads/writes.`;
+  return [
+    `Read and follow ${ROOT_DIR}\\SKILL.md and ${ROOT_DIR}\\references\\confidence-rubric.md.`,
+    `Always run Step 0 (node "${SCRIPT_PATH}" checkpoint-show) first and resume exactly where the previous run left off.`,
+    acctLine,
+    `Never mix gh.cmd and git on the same shell line, keep tests sandboxed, load memory-show before investigating, respect repository AI/assignment policies, enforce Stage 1 >= 80 and Stage 2 >= 90 with failing-before/passing-after repro tests and clean audit-diff, open Draft PRs only (--draft, Refs #<num>, transparent AI disclosure) within budget and when check-git-identity is valid, call learn + auto-tune (and propose-upgrade when spotting repeatable gaps) at end of run, persist checkpoint updates at every phase, and save the dated report under ${RUNS_DIR}\\.`,
+  ].join(" ");
+};
 
 const jobState = {
   running: false,
@@ -129,12 +136,13 @@ function getFullState() {
   } catch (err) {
     statusError = err.message;
   }
+  const cfg = readJsonSafe(CONFIG_PATH, {});
   return {
     rootDir: ROOT_DIR,
     host: `http://${HOST}:${PORT}`,
     status,
     statusError,
-    config: readJsonSafe(CONFIG_PATH, {}),
+    config: cfg,
     checkpoint: readJsonSafe(CHECKPOINT_PATH, {}),
     ledger: readJsonSafe(LEDGER_PATH, { issues: {}, repoCooldowns: {}, prHistory: [] }),
     memory: readJsonSafe(MEMORY_PATH, {
@@ -147,7 +155,7 @@ function getFullState() {
     }),
     runs: listRuns(),
     worktreeCount: countWorktrees(),
-    runPrompt: RUN_PROMPT,
+    runPrompt: RUN_PROMPT_BASE(cfg),
     job: {
       running: jobState.running,
       action: jobState.action,
@@ -266,6 +274,9 @@ function validateAndMergeConfig(existing, incoming) {
   if ("gitAuthorName" in incoming) {
     next.gitAuthorName = String(incoming.gitAuthorName || "").trim();
   }
+  if ("githubAccount" in incoming) {
+    next.githubAccount = String(incoming.githubAccount || "").trim();
+  }
   if ("gitAuthorEmail" in incoming) {
     const email = String(incoming.gitAuthorEmail || "").trim();
     if (email && !/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(email)) {
@@ -289,12 +300,15 @@ function quoteCmdArg(arg) {
 
 function runGhAsync(ghArgs) {
   return new Promise((resolve, reject) => {
+    const cfg = readJsonSafe(CONFIG_PATH, {});
+    const cmdEnv = { ...process.env, GH_PAGER: "cat", NO_COLOR: "1" };
+    if (cfg.githubAccount) cmdEnv.AGY_ACCOUNT = String(cfg.githubAccount).trim();
     const cmdLine = [quoteCmdArg(GH_CMD), ...ghArgs.map(quoteCmdArg)].join(" ");
     const child = spawn("cmd.exe", ["/d", "/s", "/c", `"${cmdLine}"`], {
       cwd: ROOT_DIR,
       windowsHide: true,
       windowsVerbatimArguments: true,
-      env: { ...process.env, GH_PAGER: "cat", NO_COLOR: "1" },
+      env: cmdEnv,
     });
     jobState.child = child;
     let stdout = "";

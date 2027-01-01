@@ -21,6 +21,7 @@ Run commands from the agent root directory (the folder containing this `SKILL.md
 
 - **Helper CLI**: `node scripts/oss_agent.mjs <command>`
 - **GitHub CLI (`gh`)**: use the Antigravity GitHub plugin launcher (`gh.cmd` on Windows, `gh` on macOS/Linux) directly from the shell.
+  - If `config.json` sets `"githubAccount"` (non-empty), set `$env:AGY_ACCOUNT = "<githubAccount>"` (PowerShell) or prefix `AGY_ACCOUNT=<githubAccount>` before every `gh` command so the agent always uses that exact account instead of the default.
   - Never wrap `gh` inside a Node script (so credentials stay scoped to direct CLI calls).
   - Never mix `gh` and plain `git` commands on the same shell line (run them as separate commands).
 - **Persistent State (gitignored, stored in this folder)**:
