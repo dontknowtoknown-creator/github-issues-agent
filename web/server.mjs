@@ -18,6 +18,7 @@ const SCRIPT_PATH = path.join(ROOT_DIR, "scripts", "oss_agent.mjs");
 const CONFIG_PATH = path.join(ROOT_DIR, "config.json");
 const LEDGER_PATH = path.join(ROOT_DIR, "ledger.json");
 const CHECKPOINT_PATH = path.join(ROOT_DIR, "checkpoint.json");
+const MEMORY_PATH = path.join(ROOT_DIR, "memory.json");
 const RUNS_DIR = path.join(ROOT_DIR, "runs");
 const WORKTREES_DIR = path.join(ROOT_DIR, "worktrees");
 const INDEX_HTML_PATH = path.join(__dirname, "index.html");
@@ -136,6 +137,14 @@ function getFullState() {
     config: readJsonSafe(CONFIG_PATH, {}),
     checkpoint: readJsonSafe(CHECKPOINT_PATH, {}),
     ledger: readJsonSafe(LEDGER_PATH, { issues: {}, repoCooldowns: {}, prHistory: [] }),
+    memory: readJsonSafe(MEMORY_PATH, {
+      lessons: [],
+      repoProfiles: {},
+      bucketStats: {},
+      autoBlockedRepos: {},
+      tuningHistory: [],
+      upgrades: [],
+    }),
     runs: listRuns(),
     worktreeCount: countWorktrees(),
     runPrompt: RUN_PROMPT,
@@ -409,6 +418,49 @@ async function handleAction(body) {
       });
       pushLog("Ledger reset to empty.", "warn");
       return { ok: true, message: "Ledger reset." };
+    }
+    case "auto-tune": {
+      const res = runAgentCli(["auto-tune"]);
+      pushLog(`Auto-tune: ${res.note}`);
+      for (const ch of res.changes || []) {
+        pushLog(`  ${ch.field}: ${ch.before} -> ${ch.after} (${ch.reason})`, "accent");
+      }
+      return { ok: true, message: res.note || "Auto-tune complete.", data: res };
+    }
+    case "decide-upgrade": {
+      const id = String(body.id || "").trim();
+      const decision = String(body.decision || "").trim();
+      const res = runAgentCli(["decide-upgrade", "--id", id, "--decision", decision]);
+      pushLog(`Upgrade ${id} marked ${decision}.`);
+      return { ok: true, message: `Upgrade ${id} marked ${decision}.`, data: res };
+    }
+    case "unblock-repo": {
+      const repo = String(body.repo || "").trim();
+      const mem = readJsonSafe(MEMORY_PATH, { autoBlockedRepos: {} });
+      if (mem.autoBlockedRepos && repo in mem.autoBlockedRepos) {
+        delete mem.autoBlockedRepos[repo];
+        mem.updatedAt = new Date().toISOString();
+        writeJsonAtomic(MEMORY_PATH, mem);
+        pushLog(`Unblocked repo: ${repo}`);
+        return { ok: true, message: `Unblocked ${repo}.` };
+      }
+      throw new Error(`Repo "${repo}" is not in autoBlockedRepos.`);
+    }
+    case "add-lesson": {
+      const issue = String(body.issue || "global/agent#0").trim();
+      const lesson = String(body.lesson || "").trim();
+      const category = String(body.category || "general").trim();
+      const scope = String(body.scope || "global").trim();
+      const language = String(body.language || "").trim();
+      if (!lesson) throw new Error("Lesson text is required.");
+      const cliArgs = [
+        "learn", "--issue", issue, "--outcome", "skipped",
+        "--category", category, "--scope", scope, "--lesson", lesson,
+      ];
+      if (language) cliArgs.push("--language", language);
+      const res = runAgentCli(cliArgs);
+      pushLog(`Saved learned lesson: ${lesson.slice(0, 80)}`);
+      return { ok: true, message: "Lesson saved to memory.json.", data: res };
     }
     case "open-runs": {
       fs.mkdirSync(RUNS_DIR, { recursive: true });

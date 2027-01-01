@@ -27,6 +27,8 @@ Run commands from the agent root directory (the folder containing this `SKILL.md
   - `config.json` — search filters, rate limits, denylist/allowlist, thresholds, dedicated commit identity, `paused` flag
   - `ledger.json` — persistent history of evaluated/skipped/failed/solved issues & repo cooldowns
   - `checkpoint.json` — exact resume state (active phase, query cursor, remaining shortlist, current issue/worktree/branch/repro command)
+  - `memory.json` — persistent learned knowledge (repo trust scores, preferred test commands, auto-blocked repos, bucket rankings, lessons, tuning history, upgrade proposals)
+  - `upgrades/` — proposed self-upgrades saved for review/testing before modifying live code
   - `runs/` — dated markdown summary report for every run
   - `worktrees/` — temporary isolated clones (kept while `checkpoint.json` is active on an unfinished issue, cleaned up once resolved/skipped)
 - **Confidence Rubric & Etiquette Rules**: [references/confidence-rubric.md](./references/confidence-rubric.md)
@@ -70,7 +72,8 @@ node scripts/oss_agent.mjs checkpoint-show
    ```
 3. Verify GitHub authentication using the plugin `gh` launcher (`auth status`).
 4. If `check-budget` returns `allowed: false` (including when `paused: true`), write a short skipped-run report under `runs/` and **exit cleanly** (keep `checkpoint.json` untouched if paused mid-issue so resuming continues right there!).
-5. Note whether `gitIdentity.valid` is `true`. If `false`, you may still discover, score, and locally prepare/test a patch report, but **DO NOT commit, fork, push, or open a Draft PR** — report the problem clearly (set `gitAuthorEmail` in `config.json` or fix `git config --global user.email`).
+5. Sync feedback on previously opened Draft PRs (if any in `ledger.json` have `status: "draft_pr_opened"` and no recorded final outcome in `memory.json`): check `gh pr view <prUrl> --json state,mergedAt,reviewComments,comments` and record `pr_merged` or `pr_closed` (plus any concise maintainer feedback lesson!) via `node scripts/oss_agent.mjs learn ...`.
+6. Note whether `gitIdentity.valid` is `true`. If `false`, you may still discover, score, and locally prepare/test a patch report, but **DO NOT commit, fork, push, or open a Draft PR** — report the problem clearly (set `gitAuthorEmail` in `config.json` or fix `git config --global user.email`).
 
 ### Step 2: Discover & Stage-1 Filter Candidates
 
@@ -101,12 +104,16 @@ Invoke the plugin `gh` launcher **directly** from the shell (do not wrap it insi
 ### Step 3: Isolated Clone & Policy/Code Investigation
 
 1. Clone shallowly into `worktrees/<owner>__<repo>__<num>` using `gh repo clone <owner/repo> <worktree> -- --depth=1` (separate command from plain `git`).
+   Load prior learned context for this repo & language BEFORE inspecting:
+   ```powershell
+   node scripts/oss_agent.mjs memory-show --repo <owner/repo> --language <lang>
+   ```
    Save checkpoint immediately: `node scripts/oss_agent.mjs checkpoint-save --phase investigating --issue "<owner/repo>#<num>" --worktree "<worktree>" --stage1-score <score>`.
 2. Run deterministic repository policy scan FIRST:
    ```powershell
    node scripts/oss_agent.mjs scan-policy --repo-dir <worktree>
    ```
-   And manually read `CONTRIBUTING.md`, `AI_POLICY.md`, `AGENTS.md`, `CLAUDE.md`, `pyproject.toml`, `package.json`, `Makefile`, etc. — **abort and skip** if any repo file reveals an AI/unsolicited-PR ban or requires assignment first.
+   And manually read `CONTRIBUTING.md`, `AI_POLICY.md`, `AGENTS.md`, `CLAUDE.md`, `pyproject.toml`, `package.json`, `Makefile`, etc. — **abort, skip, and record `learn --outcome policy_blocked`** if any repo file reveals an AI/unsolicited-PR ban or requires assignment first.
 3. Inspect the target source files and existing tests. Confirm the root cause is unambiguous and can be fixed cleanly in a minimal, tightly scoped patch (target: 1–3 source files + focused regression test).
 4. If the root cause is ambiguous, touches complex architecture/security/migrations/concurrency, or requires external APIs/Docker/secrets/network to test → clean up the worktree, record `--status skipped --stage 1` with the concrete reason, and move on.
 
@@ -168,16 +175,28 @@ Run each `git` and `gh` step as a **separate** command (never chain `gh` with `g
 7. Remove the temporary worktree folder once the branch is pushed and PR URL is recorded.
 8. Stop opening more PRs for this run once `maxDraftPrsPerRun` is reached.
 
-### Step 6: Save Resume Cursor & Write Run Report
+### Step 6: Learn, Auto-Tune, Save Resume Cursor & Write Run Report
 
 At the end of every run (even if 0 candidates qualified):
-1. If the run **finished normally** (budget exhausted, shortlist exhausted, or PR opened and `maxDraftPrsPerRun` reached), clean up temporary worktrees and advance the cursor for the next activation:
+1. Record structured learning for every evaluated/skipped/failed/PR-opened issue:
+   ```powershell
+   node scripts/oss_agent.mjs learn --issue "<owner/repo>#<num>" --outcome <pr_opened|skipped|failed|policy_blocked> --language "<lang>" --label "<label>" --test-cmd "<winning-cmd>" --category <policy|testing|repro|diff_hygiene|root_cause|general> --lesson "<concise reusable lesson>"
+   ```
+2. Run bounded safe self-tuning (clamped inside immutable safety floors — never lowers `stage2MinConfidence` below `88` or disables `audit-diff`/`--draft`):
+   ```powershell
+   node scripts/oss_agent.mjs auto-tune
+   ```
+3. If you noticed a **repeatable gap in the agent itself** (e.g., an AI-ban phrase missed by `scan-policy`, a missing lockfile pattern, or a recurring test-runner quirk), do **NOT** overwrite live scripts blindly — queue a reviewable proposal:
+   ```powershell
+   node scripts/oss_agent.mjs propose-upgrade --title "<short title>" --category <policy|testing|scoring|workflow|docs> --summary "<what failed, why, and proposed fix>"
+   ```
+4. If the run **finished normally** (budget exhausted, shortlist exhausted, or PR opened and `maxDraftPrsPerRun` reached), clean up temporary worktrees and advance the cursor for the next activation:
    ```powershell
    node scripts/oss_agent.mjs cleanup-worktrees
    node scripts/oss_agent.mjs checkpoint-clear --summary "<concise summary>"
    ```
-2. If the run **must stop mid-issue** (e.g., transient error, rate limit, or time budget), do **NOT** delete the active worktree or call `checkpoint-clear` — call `checkpoint-save --phase <current-phase> --notes "<exact next step>"` so the very next activation resumes at that exact point.
-3. Write a dated markdown report to `runs/<YYYY-MM-DD_HHMMSS>.md`.
+5. If the run **must stop mid-issue** (e.g., transient error, rate limit, or time budget), do **NOT** delete the active worktree or call `checkpoint-clear` — call `checkpoint-save --phase <current-phase> --notes "<exact next step>"` so the very next activation resumes at that exact point.
+6. Write a dated markdown report to `runs/<YYYY-MM-DD_HHMMSS>.md`.
 
 Include:
 - Run timestamp, budget status, query cursor before/after, and git identity status

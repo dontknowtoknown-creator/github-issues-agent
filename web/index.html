@@ -236,6 +236,7 @@
       <button class="tab active" data-tab="overview">Overview &amp; Console</button>
       <button class="tab" data-tab="config">Configuration</button>
       <button class="tab" data-tab="ledger">Issue Ledger</button>
+      <button class="tab" data-tab="learning">Learning &amp; Upgrades</button>
       <button class="tab" data-tab="runs">Runs &amp; Reports</button>
     </div>
 
@@ -339,6 +340,53 @@
             </thead>
             <tbody id="ledger-body"></tbody>
           </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-learning">
+      <div class="grid-2" style="margin-bottom:14px;">
+        <div class="card">
+          <div class="section-title">
+            <span>Learned Bucket Rankings</span>
+            <button class="sm primary" id="btn-autotune">Run Auto-Tune</button>
+          </div>
+          <table>
+            <thead><tr><th>Language | Label</th><th>Attempts</th><th>Merged</th><th>Closed</th><th>Score</th></tr></thead>
+            <tbody id="buckets-body"></tbody>
+          </table>
+          <div class="hint-box" style="margin-top:12px;">
+            Self-tuning operates strictly inside immutable safety floors (<code>stage1: 75–95</code>, <code>stage2: 88–98</code>) and never disables <code>--draft</code>, secret scanning, or policy checks.
+          </div>
+        </div>
+        <div class="card">
+          <h3 class="section-title">Auto-Blocked &amp; Repo Trust</h3>
+          <div id="autoblocked-list" style="margin-bottom:12px;font-size:12.5px;"></div>
+          <table>
+            <thead><tr><th>Repo</th><th>Trust</th><th>PRs (M/C)</th><th>Test Cmd</th></tr></thead>
+            <tbody id="repos-body"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3 class="section-title">Learned Lessons</h3>
+          <div class="toolbar">
+            <input id="lesson-text" placeholder="Add a reusable lesson..." style="flex:1;min-width:180px;" />
+            <select id="lesson-scope">
+              <option value="global">global</option>
+              <option value="language">language</option>
+              <option value="repo">repo</option>
+            </select>
+            <input id="lesson-lang" placeholder="lang (opt)" style="width:95px;" />
+            <button class="sm primary" id="btn-add-lesson">Add</button>
+          </div>
+          <div id="lessons-list" style="max-height:260px;overflow-y:auto;font-size:12.5px;"></div>
+        </div>
+        <div class="card">
+          <h3 class="section-title">Proposed Self-Upgrades &amp; Tuning Log</h3>
+          <div id="upgrades-list" style="margin-bottom:14px;font-size:12.5px;"></div>
+          <div id="tuning-list" style="max-height:180px;overflow-y:auto;font-size:12px;font-family:var(--mono);"></div>
         </div>
       </div>
     </section>
@@ -520,6 +568,64 @@
       }
     }
 
+    function renderLearning() {
+      const mem = state?.memory || {};
+      const buckets = Object.entries(mem.bucketStats || {}).sort((a, b) => (b[1].score || 0) - (a[1].score || 0));
+      $("buckets-body").innerHTML = buckets.length
+        ? buckets.map(([k, v]) =>
+            '<tr><td style="font-family:var(--mono);">' + escapeHtml(k) + '</td><td>' + (v.attempts || 0) + '</td><td>' + (v.prMerged || 0) + '</td><td>' + (v.prClosed || 0) + '</td><td><strong>' + Math.round((v.score ?? 0.5) * 100) + '%</strong></td></tr>'
+          ).join("")
+        : '<tr><td colspan="5" class="muted">No bucket stats learned yet.</td></tr>';
+
+      const ab = Object.entries(mem.autoBlockedRepos || {});
+      $("autoblocked-list").innerHTML = ab.length
+        ? ab.map(([r, info]) =>
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--border);">' +
+            '<div><strong style="font-family:var(--mono);">' + escapeHtml(r) + '</strong><div class="muted" style="font-size:11.5px;">' + escapeHtml(info.reason) + '</div></div>' +
+            '<button class="sm" data-unblock="' + escapeHtml(r) + '">Unblock</button></div>'
+          ).join("")
+        : '<span class="muted">No auto-blocked repos.</span>';
+      $("autoblocked-list").querySelectorAll("[data-unblock]").forEach((btn) => {
+        btn.addEventListener("click", () => triggerAction("unblock-repo", { repo: btn.dataset.unblock }));
+      });
+
+      const repos = Object.entries(mem.repoProfiles || {}).sort((a, b) => (b[1].trustScore || 0) - (a[1].trustScore || 0)).slice(0, 12);
+      $("repos-body").innerHTML = repos.length
+        ? repos.map(([r, p]) =>
+            '<tr><td style="font-family:var(--mono);">' + escapeHtml(r) + '</td><td>' + (p.trustScore ?? 50) + '</td><td>' + (p.prMerged || 0) + '/' + (p.prClosed || 0) + '</td><td style="font-family:var(--mono);font-size:11px;">' + escapeHtml(p.preferredTestCmd || "—") + '</td></tr>'
+          ).join("")
+        : '<tr><td colspan="4" class="muted">No repo profiles recorded yet.</td></tr>';
+
+      const lessons = mem.lessons || [];
+      $("lessons-list").innerHTML = lessons.length
+        ? lessons.map((l) =>
+            '<div style="padding:7px 0;border-bottom:1px solid var(--border);">' +
+            '<span class="chip on" style="margin-right:6px;">' + escapeHtml(l.scope) + (l.target && l.target !== "all" ? ":" + escapeHtml(l.target) : "") + '</span>' +
+            '<span class="muted" style="font-size:11px;">' + escapeHtml(l.category) + ' · hits=' + (l.hits || 1) + '</span>' +
+            '<div style="margin-top:4px;">' + escapeHtml(l.lesson) + '</div></div>'
+          ).join("")
+        : '<div class="muted">No lessons recorded yet. The agent adds them automatically after every run.</div>';
+
+      const upgrades = mem.upgrades || [];
+      $("upgrades-list").innerHTML = upgrades.length
+        ? upgrades.map((u) => {
+            const btns = u.status === "pending"
+              ? '<div style="display:flex;gap:6px;margin-top:6px;"><button class="sm success" data-upg="' + escapeHtml(u.id) + '" data-dec="approved">Approve</button><button class="sm danger" data-upg="' + escapeHtml(u.id) + '" data-dec="rejected">Reject</button></div>'
+              : '<span class="chip" style="margin-left:6px;">' + escapeHtml(u.status) + '</span>';
+            return '<div style="padding:7px 0;border-bottom:1px solid var(--border);"><strong>' + escapeHtml(u.title) + '</strong>' +
+              '<div class="muted" style="font-size:11.5px;margin-top:2px;">' + escapeHtml(u.summary) + '</div>' + btns + '</div>';
+          }).join("")
+        : '<div class="muted">No proposed self-upgrades yet.</div>';
+      $("upgrades-list").querySelectorAll("[data-upg]").forEach((btn) => {
+        btn.addEventListener("click", () => triggerAction("decide-upgrade", { id: btn.dataset.upg, decision: btn.dataset.dec }));
+      });
+
+      const th = mem.tuningHistory || [];
+      $("tuning-list").innerHTML = th.length
+        ? th.slice(0, 8).map((t) => '<div style="padding:4px 0;border-bottom:1px solid var(--border);"><span class="log-ts">' + escapeHtml((t.at || "").slice(0, 16).replace("T", " ")) + '</span>' + escapeHtml(t.note || "") + '</div>').join("")
+        : '<div class="muted">No auto-tune history yet.</div>';
+    }
+
     function renderRuns() {
       const list = $("runs-list");
       const runs = state?.runs || [];
@@ -617,6 +723,7 @@
 
       fillConfigForm(cfg);
       renderLedger();
+      renderLearning();
       renderRuns();
     }
 
@@ -674,6 +781,17 @@
       if (confirm("Reset the entire issue ledger and repo cooldowns?")) {
         triggerAction("reset-ledger");
       }
+    });
+    $("btn-autotune").addEventListener("click", () => triggerAction("auto-tune"));
+    $("btn-add-lesson").addEventListener("click", async () => {
+      const lesson = $("lesson-text").value.trim();
+      if (!lesson) return;
+      await triggerAction("add-lesson", {
+        lesson,
+        scope: $("lesson-scope").value,
+        language: $("lesson-lang").value.trim(),
+      });
+      $("lesson-text").value = "";
     });
 
     document.querySelectorAll("#panel-config input, #panel-config textarea").forEach((el) => {

@@ -20,6 +20,11 @@
  *   scan-policy --repo-dir <path>
  *   audit-diff --repo-dir <path> [--strict]
  *   record --issue <owner/repo#num> --status <status> --stage <1|2> --confidence <0-100> --reason <text> [--pr-url <url>]
+ *   memory-show [--repo <owner/repo>] [--language <lang>]
+ *   learn --issue <owner/repo#num> --outcome <pr_merged|pr_closed|pr_opened|skipped|failed|policy_blocked> [--language <lang>] [--label <label>] [--test-cmd <cmd>] [--category <c>] [--lesson <t>]
+ *   auto-tune [--dry-run]
+ *   propose-upgrade --title <t> --category <c> --summary <s> [--patch-file <f>]
+ *   decide-upgrade --id <id> --decision <approved|rejected> [--note <t>]
  *   cleanup-worktrees
  */
 
@@ -99,6 +104,25 @@ const DEFAULT_CHECKPOINT = {
   shortlist: [],
   currentIssue: null,
   updatedAt: null,
+};
+
+const DEFAULT_MEMORY = {
+  version: 1,
+  lessons: [],
+  repoProfiles: {},
+  bucketStats: {},
+  autoBlockedRepos: {},
+  tuningHistory: [],
+  upgrades: [],
+  updatedAt: null,
+};
+
+// Immutable safety constitution: auto-tuning can never violate these bounds.
+const SAFETY_FLOORS = {
+  stage1MinConfidence: [75, 95],
+  stage2MinConfidence: [88, 98],
+  maxDraftPrsPerDay: [0, 2],
+  maxDraftPrsPer7Days: [0, 5],
 };
 
 const BAD_LABELS = new Set([
@@ -234,6 +258,8 @@ function getPaths(stateDir = DEFAULT_STATE_DIR) {
     configPath: path.join(stateDir, "config.json"),
     ledgerPath: path.join(stateDir, "ledger.json"),
     checkpointPath: path.join(stateDir, "checkpoint.json"),
+    memoryPath: path.join(stateDir, "memory.json"),
+    upgradesDir: path.join(stateDir, "upgrades"),
     runsDir: path.join(stateDir, "runs"),
     worktreesDir: path.join(stateDir, "worktrees"),
   };
@@ -281,6 +307,33 @@ function loadCheckpoint(stateDir = DEFAULT_STATE_DIR) {
     ...raw,
     shortlist: Array.isArray(raw.shortlist) ? raw.shortlist : [],
   };
+}
+
+function loadMemory(stateDir = DEFAULT_STATE_DIR) {
+  const { memoryPath } = getPaths(stateDir);
+  const raw = readJson(memoryPath, DEFAULT_MEMORY);
+  return {
+    version: raw.version || 1,
+    lessons: Array.isArray(raw.lessons) ? raw.lessons : [],
+    repoProfiles: raw.repoProfiles || {},
+    bucketStats: raw.bucketStats || {},
+    autoBlockedRepos: raw.autoBlockedRepos || {},
+    tuningHistory: Array.isArray(raw.tuningHistory) ? raw.tuningHistory : [],
+    upgrades: Array.isArray(raw.upgrades) ? raw.upgrades : [],
+    updatedAt: raw.updatedAt || null,
+  };
+}
+
+function computeBucketScore(stats) {
+  if (!stats) return 0.5;
+  const attempts = Math.max(0, stats.attempts || 0);
+  const reward =
+    (stats.prMerged || 0) * 3 +
+    (stats.prOpened || 0) * 1.2 -
+    (stats.prClosed || 0) * 1.5 -
+    (stats.policyBlocks || 0) * 2;
+  const raw = (reward + 2.5) / (attempts + 5);
+  return Math.max(0, Math.min(1, Number(raw.toFixed(3))));
 }
 
 function commandExists(bin) {
@@ -566,6 +619,7 @@ function cmdInit(args) {
   ensureDir(paths.stateDir);
   ensureDir(paths.runsDir);
   ensureDir(paths.worktreesDir);
+  ensureDir(paths.upgradesDir);
 
   const created = [];
   if (force || !fs.existsSync(paths.configPath)) {
@@ -580,6 +634,10 @@ function cmdInit(args) {
     writeJsonAtomic(paths.checkpointPath, DEFAULT_CHECKPOINT);
     created.push(paths.checkpointPath);
   }
+  if (force || !fs.existsSync(paths.memoryPath)) {
+    writeJsonAtomic(paths.memoryPath, DEFAULT_MEMORY);
+    created.push(paths.memoryPath);
+  }
   console.log(JSON.stringify({ ok: true, stateDir, created }, null, 2));
 }
 
@@ -588,9 +646,17 @@ function cmdStatus(args) {
   const config = loadConfig(stateDir);
   const ledger = loadLedger(stateDir);
   const checkpoint = loadCheckpoint(stateDir);
+  const memory = loadMemory(stateDir);
   const budget = computeBudget(config, ledger);
   const gitIdentity = checkGitIdentity(config);
   const toolchains = detectToolchains();
+
+  let prMerged = 0;
+  let prClosed = 0;
+  for (const rp of Object.values(memory.repoProfiles)) {
+    prMerged += rp.prMerged || 0;
+    prClosed += rp.prClosed || 0;
+  }
 
   const counts = {
     total: 0,
@@ -638,6 +704,16 @@ function cmdStatus(args) {
         },
         toolchains,
         ledgerSummary: counts,
+        memorySummary: {
+          lessons: memory.lessons.length,
+          trackedRepos: Object.keys(memory.repoProfiles).length,
+          trackedBuckets: Object.keys(memory.bucketStats).length,
+          autoBlockedRepos: Object.keys(memory.autoBlockedRepos).length,
+          pendingUpgrades: memory.upgrades.filter((u) => u.status === "pending").length,
+          tuningRuns: memory.tuningHistory.length,
+          prMerged,
+          prClosed,
+        },
         recentIssues,
       },
       null,
@@ -897,16 +973,29 @@ function cmdQueries(args) {
     });
   }
 
-  // Rotate search queries starting at cursor so subsequent runs continue into new buckets
+  // Rank search buckets by learned success rate (with rotation for exploration)
+  const memory = loadMemory(stateDir);
   const allowlistQueries = queries.filter((q) => q.source === "allowlist");
-  const searchQueries = queries.filter((q) => q.source !== "allowlist");
-  const offset = searchQueries.length > 0 ? cursor % searchQueries.length : 0;
-  const rotatedSearch = [
-    ...searchQueries.slice(offset),
-    ...searchQueries.slice(0, offset),
+  const searchQueries = queries
+    .filter((q) => q.source !== "allowlist")
+    .map((q) => {
+      const bKey = `${String(q.language || "any").toLowerCase()}|${String(q.label || "any").toLowerCase()}`;
+      return { ...q, learnedScore: computeBucketScore(memory.bucketStats[bKey]) };
+    });
+  const rankedByScore = [...searchQueries].sort((a, b) => b.learnedScore - a.learnedScore);
+  const topExploit = rankedByScore.slice(0, 3);
+  const topKeys = new Set(topExploit.map((q) => `${q.language}|${q.label}`));
+  const explorePool = searchQueries.filter((q) => !topKeys.has(`${q.language}|${q.label}`));
+  const offset = explorePool.length > 0 ? cursor % explorePool.length : 0;
+  const rotatedExplore = [
+    ...explorePool.slice(offset),
+    ...explorePool.slice(0, offset),
   ];
-  const selected = [...allowlistQueries, ...rotatedSearch].slice(0, 6);
-  const nextCursor = searchQueries.length > 0 ? (offset + Math.max(1, 6 - allowlistQueries.length)) % searchQueries.length : 0;
+  const selected = [...allowlistQueries, ...topExploit, ...rotatedExplore].slice(0, 6);
+  const nextCursor =
+    explorePool.length > 0
+      ? (offset + Math.max(1, 6 - allowlistQueries.length - topExploit.length)) % explorePool.length
+      : 0;
 
   console.log(
     JSON.stringify(
@@ -917,7 +1006,7 @@ function cmdQueries(args) {
         totalQueryBuckets: searchQueries.length,
         recommendedMaxQueries: 6,
         queries: selected,
-        note: "Invoke each flags list directly via gh.cmd, concatenate the JSON arrays, and pass to filter-search --input <file.json>.",
+        note: "Invoke each flags list directly via gh CLI, concatenate JSON arrays, and pass to filter-search --input <file.json>.",
       },
       null,
       2
@@ -933,6 +1022,7 @@ function cmdFilterSearch(args) {
   }
   const config = loadConfig(stateDir);
   const ledger = loadLedger(stateDir);
+  const memory = loadMemory(stateDir);
   const budget = computeBudget(config, ledger);
   const maxPerRepo = parseInt(
     args["max-per-repo"] || String(config.maxIssuesPerRepoPerRun || 2),
@@ -944,6 +1034,9 @@ function cmdFilterSearch(args) {
   const items = Array.isArray(raw) ? raw.flat() : [];
   const denylist = new Set(
     (config.denylistRepos || []).map((r) => String(r).toLowerCase())
+  );
+  const autoBlocked = new Set(
+    Object.keys(memory.autoBlockedRepos || {}).map((r) => r.toLowerCase())
   );
   const allowlist = new Set(
     (config.allowlistRepos || []).map((r) => String(r).toLowerCase())
@@ -968,6 +1061,10 @@ function cmdFilterSearch(args) {
     const isAllowlisted = allowlist.has(ownerRepo.toLowerCase());
     if (denylist.has(ownerRepo.toLowerCase())) {
       skipped.push({ issue: key, reason: "denylisted_repo" });
+      continue;
+    }
+    if (autoBlocked.has(ownerRepo.toLowerCase())) {
+      skipped.push({ issue: key, reason: "auto_blocked_learned" });
       continue;
     }
     if (budget.activeRepoCooldowns[ownerRepo]) {
@@ -1436,6 +1533,365 @@ function cmdAuditDiff(args) {
   if (args.strict && !result.pass) process.exit(2);
 }
 
+function cmdMemoryShow(args) {
+  const stateDir = args["state-dir"] || DEFAULT_STATE_DIR;
+  const memory = loadMemory(stateDir);
+  const repo = args.repo ? String(args.repo).toLowerCase() : null;
+  const lang = args.language ? String(args.language).toLowerCase() : null;
+
+  if (!repo && !lang) {
+    console.log(JSON.stringify(memory, null, 2));
+    return;
+  }
+
+  const relevantLessons = memory.lessons.filter((l) => {
+    if (l.scope === "global") return true;
+    if (repo && l.scope === "repo" && String(l.target || "").toLowerCase() === repo) return true;
+    if (lang && l.scope === "language" && String(l.target || "").toLowerCase() === lang) return true;
+    return false;
+  });
+
+  const repoProfile = repo
+    ? Object.entries(memory.repoProfiles).find(([k]) => k.toLowerCase() === repo)?.[1] || null
+    : null;
+  const isAutoBlocked = repo
+    ? Boolean(Object.keys(memory.autoBlockedRepos).find((k) => k.toLowerCase() === repo))
+    : false;
+
+  console.log(
+    JSON.stringify(
+      {
+        repoProfile,
+        isAutoBlocked,
+        relevantLessons: relevantLessons.slice(0, 30),
+        bucketStats: memory.bucketStats,
+      },
+      null,
+      2
+    )
+  );
+}
+
+function cmdLearn(args) {
+  const stateDir = args["state-dir"] || DEFAULT_STATE_DIR;
+  const issueKey = String(args.issue || "").trim();
+  const outcome = String(args.outcome || "").trim();
+  const allowedOutcomes = new Set([
+    "pr_merged",
+    "pr_closed",
+    "pr_opened",
+    "skipped",
+    "failed",
+    "policy_blocked",
+  ]);
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+$/.test(issueKey)) {
+    throw new Error(`Invalid --issue "${issueKey}". Expected owner/repo#123.`);
+  }
+  if (!allowedOutcomes.has(outcome)) {
+    throw new Error(
+      `Invalid --outcome "${outcome}". Allowed: ${[...allowedOutcomes].join(", ")}`
+    );
+  }
+
+  const { memoryPath } = getPaths(stateDir);
+  const memory = loadMemory(stateDir);
+  const ownerRepo = issueKey.split("#")[0];
+  const nowIso = new Date().toISOString();
+  const lang = args.language ? String(args.language).toLowerCase().trim() : null;
+  const label = args.label ? String(args.label).toLowerCase().trim() : null;
+  const testCmd = args["test-cmd"] ? String(args["test-cmd"]).trim() : null;
+  const lessonText = args.lesson ? String(args.lesson).trim() : null;
+  const category = args.category ? String(args.category).trim() : "general";
+
+  const rp = memory.repoProfiles[ownerRepo] || {
+    seen: 0,
+    prOpened: 0,
+    prMerged: 0,
+    prClosed: 0,
+    skipped: 0,
+    failed: 0,
+    policyBlocks: 0,
+    trustScore: 50,
+    preferredTestCmd: null,
+    language: lang,
+    lastOutcomeAt: null,
+  };
+  rp.seen++;
+  if (lang) rp.language = lang;
+  if (testCmd) rp.preferredTestCmd = testCmd;
+  if (outcome === "pr_merged") {
+    rp.prMerged++;
+    rp.trustScore = Math.min(100, rp.trustScore + 15);
+  } else if (outcome === "pr_closed") {
+    rp.prClosed++;
+    rp.trustScore = Math.max(0, rp.trustScore - 20);
+  } else if (outcome === "pr_opened") {
+    rp.prOpened++;
+    rp.trustScore = Math.min(100, rp.trustScore + 5);
+  } else if (outcome === "policy_blocked") {
+    rp.policyBlocks++;
+    rp.trustScore = 0;
+  } else if (outcome === "failed") {
+    rp.failed++;
+    rp.trustScore = Math.max(0, rp.trustScore - 5);
+  } else {
+    rp.skipped++;
+  }
+  rp.lastOutcomeAt = nowIso;
+  memory.repoProfiles[ownerRepo] = rp;
+
+  let autoBlockedReason = null;
+  if (outcome === "policy_blocked") {
+    autoBlockedReason = lessonText || "Repository policy blocks automated/AI/unsolicited PRs.";
+  } else if (rp.prClosed >= 2 && rp.prMerged === 0) {
+    autoBlockedReason = `Auto-blocked after ${rp.prClosed} unmerged Draft PRs.`;
+  }
+  if (autoBlockedReason) {
+    memory.autoBlockedRepos[ownerRepo] = {
+      reason: autoBlockedReason,
+      blockedAt: nowIso,
+    };
+  }
+
+  if (lang || label) {
+    const bKey = `${lang || "any"}|${label || "any"}`;
+    const bs = memory.bucketStats[bKey] || {
+      attempts: 0,
+      prOpened: 0,
+      prMerged: 0,
+      prClosed: 0,
+      skipped: 0,
+      failed: 0,
+      policyBlocks: 0,
+      score: 0.5,
+    };
+    bs.attempts++;
+    if (outcome === "pr_merged") bs.prMerged++;
+    else if (outcome === "pr_closed") bs.prClosed++;
+    else if (outcome === "pr_opened") bs.prOpened++;
+    else if (outcome === "policy_blocked") bs.policyBlocks++;
+    else if (outcome === "failed") bs.failed++;
+    else bs.skipped++;
+    bs.score = computeBucketScore(bs);
+    memory.bucketStats[bKey] = bs;
+  }
+
+  if (lessonText) {
+    const scope =
+      args.scope && ["global", "language", "repo"].includes(String(args.scope))
+        ? String(args.scope)
+        : category === "policy"
+          ? "repo"
+          : lang && category === "testing"
+            ? "language"
+            : "repo";
+    const target = scope === "repo" ? ownerRepo : scope === "language" ? lang || "any" : "all";
+    const norm = lessonText.toLowerCase();
+    const existing = memory.lessons.find(
+      (l) => l.scope === scope && l.target === target && l.lesson.toLowerCase() === norm
+    );
+    if (existing) {
+      existing.hits = (existing.hits || 1) + 1;
+      existing.updatedAt = nowIso;
+    } else {
+      memory.lessons.unshift({
+        id: `LES-${Date.now().toString(36)}`,
+        scope,
+        target,
+        category,
+        outcome,
+        lesson: lessonText.slice(0, 400),
+        sourceIssue: issueKey,
+        hits: 1,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      if (memory.lessons.length > 200) {
+        memory.lessons.length = 200;
+      }
+    }
+  }
+
+  memory.updatedAt = nowIso;
+  writeJsonAtomic(memoryPath, memory);
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        issue: issueKey,
+        outcome,
+        repoProfile: rp,
+        autoBlocked: Boolean(autoBlockedReason),
+        autoBlockedReason,
+      },
+      null,
+      2
+    )
+  );
+}
+
+function cmdAutoTune(args) {
+  const stateDir = args["state-dir"] || DEFAULT_STATE_DIR;
+  const dryRun = Boolean(args["dry-run"]);
+  const { configPath, memoryPath } = getPaths(stateDir);
+  const config = loadConfig(stateDir);
+  const memory = loadMemory(stateDir);
+
+  let prMerged = 0;
+  let prClosed = 0;
+  for (const rp of Object.values(memory.repoProfiles)) {
+    prMerged += rp.prMerged || 0;
+    prClosed += rp.prClosed || 0;
+  }
+  const resolved = prMerged + prClosed;
+  const mergeRate = resolved > 0 ? prMerged / resolved : null;
+  const changes = [];
+  const nextConfig = { ...config };
+  const clamp = (val, [min, max]) => Math.max(min, Math.min(max, val));
+
+  if (resolved >= 3) {
+    if (mergeRate < 0.5) {
+      const oldS2 = config.stage2MinConfidence;
+      const newS2 = clamp(oldS2 + 2, SAFETY_FLOORS.stage2MinConfidence);
+      if (newS2 !== oldS2) {
+        nextConfig.stage2MinConfidence = newS2;
+        changes.push({
+          field: "stage2MinConfidence",
+          before: oldS2,
+          after: newS2,
+          reason: `Low merge rate (${prMerged}/${resolved} = ${Math.round(mergeRate * 100)}%) — raising quality bar.`,
+        });
+      }
+      const oldS1 = config.stage1MinConfidence;
+      const newS1 = clamp(oldS1 + 2, SAFETY_FLOORS.stage1MinConfidence);
+      if (newS1 !== oldS1) {
+        nextConfig.stage1MinConfidence = newS1;
+        changes.push({
+          field: "stage1MinConfidence",
+          before: oldS1,
+          after: newS1,
+          reason: `Low merge rate (${prMerged}/${resolved}) — being more selective at triage.`,
+        });
+      }
+    } else if (mergeRate >= 0.85 && resolved >= 5) {
+      const oldS2 = config.stage2MinConfidence;
+      const newS2 = clamp(oldS2 - 1, SAFETY_FLOORS.stage2MinConfidence);
+      if (newS2 !== oldS2) {
+        nextConfig.stage2MinConfidence = newS2;
+        changes.push({
+          field: "stage2MinConfidence",
+          before: oldS2,
+          after: newS2,
+          reason: `Strong merge rate (${prMerged}/${resolved} = ${Math.round(mergeRate * 100)}%) — relaxing within immutable safety floor (>=${SAFETY_FLOORS.stage2MinConfidence[0]}).`,
+        });
+      }
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const record = {
+    at: nowIso,
+    dryRun,
+    resolvedPrs: resolved,
+    prMerged,
+    prClosed,
+    mergeRate: mergeRate !== null ? Number(mergeRate.toFixed(3)) : null,
+    changes,
+    note:
+      resolved < 3
+        ? `Insufficient resolved PR outcomes (${resolved}/3 minimum) — keeping thresholds unchanged.`
+        : changes.length === 0
+          ? "Thresholds already optimal within safety floors."
+          : `Applied ${changes.length} bounded tuning adjustment(s).`,
+  };
+
+  if (!dryRun) {
+    if (changes.length > 0) writeJsonAtomic(configPath, nextConfig);
+    memory.tuningHistory.unshift(record);
+    if (memory.tuningHistory.length > 50) memory.tuningHistory.length = 50;
+    memory.updatedAt = nowIso;
+    writeJsonAtomic(memoryPath, memory);
+  }
+
+  console.log(JSON.stringify({ ok: true, safetyFloors: SAFETY_FLOORS, ...record }, null, 2));
+}
+
+function cmdProposeUpgrade(args) {
+  const stateDir = args["state-dir"] || DEFAULT_STATE_DIR;
+  const title = String(args.title || "").trim();
+  const category = String(args.category || "workflow").trim();
+  const summary = String(args.summary || "").trim();
+  if (!title || !summary) {
+    throw new Error("--title and --summary are required.");
+  }
+  const { memoryPath, upgradesDir } = getPaths(stateDir);
+  ensureDir(upgradesDir);
+  const memory = loadMemory(stateDir);
+  const nowIso = new Date().toISOString();
+  const id = `UPG-${nowIso.replace(/[-:TZ.]/g, "").slice(0, 14)}-${Math.random().toString(36).slice(2, 6)}`;
+  let patchPreview = null;
+  if (args["patch-file"]) {
+    const pf = path.resolve(String(args["patch-file"]));
+    if (fs.existsSync(pf)) {
+      patchPreview = fs.readFileSync(pf, "utf8").slice(0, 20000);
+    }
+  }
+  const proposal = {
+    id,
+    title: title.slice(0, 140),
+    category,
+    summary: summary.slice(0, 1000),
+    patchPreview,
+    status: "pending",
+    createdAt: nowIso,
+    decidedAt: null,
+    note: null,
+  };
+  writeJsonAtomic(path.join(upgradesDir, `${id}.json`), proposal);
+  memory.upgrades.unshift({
+    id: proposal.id,
+    title: proposal.title,
+    category: proposal.category,
+    summary: proposal.summary,
+    status: "pending",
+    createdAt: nowIso,
+    decidedAt: null,
+    note: null,
+  });
+  memory.updatedAt = nowIso;
+  writeJsonAtomic(memoryPath, memory);
+  console.log(JSON.stringify({ ok: true, proposal }, null, 2));
+}
+
+function cmdDecideUpgrade(args) {
+  const stateDir = args["state-dir"] || DEFAULT_STATE_DIR;
+  const id = String(args.id || "").trim();
+  const decision = String(args.decision || "").trim();
+  if (!id || !["approved", "rejected"].includes(decision)) {
+    throw new Error('--id and --decision <approved|rejected> are required.');
+  }
+  const { memoryPath, upgradesDir } = getPaths(stateDir);
+  const memory = loadMemory(stateDir);
+  const entry = memory.upgrades.find((u) => u.id === id);
+  if (!entry) throw new Error(`Upgrade "${id}" not found.`);
+  const nowIso = new Date().toISOString();
+  entry.status = decision;
+  entry.decidedAt = nowIso;
+  entry.note = args.note ? String(args.note).trim() : null;
+  memory.updatedAt = nowIso;
+  writeJsonAtomic(memoryPath, memory);
+
+  const detailFile = path.join(upgradesDir, `${id}.json`);
+  if (/^[A-Za-z0-9_-]+$/.test(id) && fs.existsSync(detailFile)) {
+    const detail = readJson(detailFile, {});
+    detail.status = decision;
+    detail.decidedAt = nowIso;
+    detail.note = entry.note;
+    writeJsonAtomic(detailFile, detail);
+  }
+  console.log(JSON.stringify({ ok: true, upgrade: entry }, null, 2));
+}
+
 function cmdCleanupWorktrees(args) {
   const stateDir = args["state-dir"] || DEFAULT_STATE_DIR;
   const { worktreesDir } = getPaths(stateDir);
@@ -1484,13 +1940,23 @@ function main() {
       return cmdScanPolicy(args);
     case "record":
       return cmdRecord(args);
+    case "memory-show":
+      return cmdMemoryShow(args);
+    case "learn":
+      return cmdLearn(args);
+    case "auto-tune":
+      return cmdAutoTune(args);
+    case "propose-upgrade":
+      return cmdProposeUpgrade(args);
+    case "decide-upgrade":
+      return cmdDecideUpgrade(args);
     case "audit-diff":
       return cmdAuditDiff(args);
     case "cleanup-worktrees":
       return cmdCleanupWorktrees(args);
     default:
       console.error(
-        "Usage: node oss_agent.mjs <init|status|check-budget|check-git-identity|checkpoint-show|checkpoint-save|checkpoint-pop|checkpoint-clear|queries|filter-search|score-issue|scan-policy|record|audit-diff|cleanup-worktrees>"
+        "Usage: node oss_agent.mjs <init|status|check-budget|check-git-identity|checkpoint-show|checkpoint-save|checkpoint-pop|checkpoint-clear|queries|filter-search|score-issue|scan-policy|record|memory-show|learn|auto-tune|propose-upgrade|decide-upgrade|audit-diff|cleanup-worktrees>"
       );
       process.exit(1);
   }

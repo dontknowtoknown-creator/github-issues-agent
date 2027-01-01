@@ -39,7 +39,14 @@ node scripts/oss_agent.mjs status
 - `start_dashboard.cmd` — Windows one-click launcher for the local dashboard.
 - `docs/index.html` — Static GitHub Pages site & interactive `config.json` generator.
 - `config.example.json` — Clean template (copy to gitignored `config.json`).
-- Runtime-only (gitignored): `config.json`, `ledger.json`, `checkpoint.json`, `runs/`, `worktrees/`.
+- Runtime-only (gitignored): `config.json`, `ledger.json`, `checkpoint.json`, `memory.json`, `upgrades/`, `runs/`, `worktrees/`.
+
+## Self-Learning & Safe Self-Upgrading
+
+- **Persistent memory (`memory.json`)**: tracks per-repo trust scores, winning test commands, auto-blocked repos (policy bans or repeated unmerged PRs), `(language, label)` success rates, and reusable lessons loaded before evaluating new issues.
+- **Bandit-ranked discovery**: `queries` exploits the highest-converting buckets while rotating unexplored ones.
+- **Bounded auto-tuning (`auto-tune`)**: adjusts confidence thresholds based on real merge/close rates strictly inside immutable safety floors (`stage1: 75–95`, `stage2: 88–98`) — never lowers safety or disables `--draft` / secret scanning / policy checks.
+- **Reviewable code upgrades (`propose-upgrade` / `decide-upgrade`)**: queues improvement proposals under `upgrades/` for approval inside the dashboard's **Learning & Upgrades** tab instead of blindly rewriting live code.
 
 ## Quick Commands
 

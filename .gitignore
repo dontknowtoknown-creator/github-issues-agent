@@ -2,6 +2,8 @@
 config.json
 ledger.json
 checkpoint.json
+memory.json
+upgrades/
 runs/
 worktrees/
 *.tmp.*
