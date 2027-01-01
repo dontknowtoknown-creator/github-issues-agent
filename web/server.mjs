@@ -355,6 +355,54 @@ function startBackgroundJob(actionName, fn) {
     });
 }
 
+function buildRestSearchQuery(spec) {
+  // Convert emitted gh search flags into GitHub REST search/issues query syntax
+  const flags = Array.isArray(spec.flags) ? spec.flags : [];
+  const parts = ["is:issue"];
+  for (let i = 0; i < flags.length; i++) {
+    const f = flags[i];
+    if (f === "--state" && flags[i + 1]) { parts.push(`is:${flags[++i]}`); }
+    else if (f === "--no-assignee") { parts.push("no:assignee"); }
+    else if (f.startsWith("--archived=")) { parts.push(`archived:${f.split("=")[1]}`); }
+    else if (f === "--repo" && flags[i + 1]) { parts.push(`repo:${flags[++i]}`); }
+    else if (f === "--language" && flags[i + 1]) { parts.push(`language:${flags[++i]}`); }
+    else if (f === "--label" && flags[i + 1]) { parts.push(`label:"${flags[++i]}"`); }
+    else if (f === "--updated" && flags[i + 1]) { parts.push(`updated:${flags[++i]}`); }
+  }
+  return parts.join(" ");
+}
+
+async function searchIssuesPublicRest(spec) {
+  const q = buildRestSearchQuery(spec);
+  const apiUrl = `https://api.github.com/search/issues?q=${encodeURIComponent(q)}&sort=updated&order=desc&per_page=15`;
+  const resp = await fetch(apiUrl, {
+    headers: {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "github-issues-agent-dashboard",
+    },
+  });
+  if (!resp.ok) {
+    const msg = await resp.text().catch(() => resp.statusText);
+    throw new Error(`GitHub public API HTTP ${resp.status}: ${msg.slice(0, 200)}`);
+  }
+  const data = await resp.json();
+  return (data.items || [])
+    .filter((item) => !item.pull_request)
+    .map((item) => {
+      const m = String(item.repository_url || "").match(/\/repos\/([^/]+\/[^/]+)$/);
+      return {
+        repository: { nameWithOwner: m ? m[1] : "" },
+        number: item.number,
+        title: item.title,
+        url: item.html_url,
+        labels: (item.labels || []).map((l) => ({ name: l.name || l })),
+        commentsCount: item.comments || 0,
+        createdAt: item.created_at,
+        updatedAt: item.updated_at,
+      };
+    });
+}
+
 async function handleAction(body) {
   const action = String(body.action || "");
   switch (action) {
@@ -489,7 +537,7 @@ async function handleAction(body) {
         if (res.stderr) pushLog(res.stderr, res.code === 0 ? "info" : "warn");
         if (res.code !== 0) {
           throw new Error(
-            "GitHub CLI is not authenticated outside Antigravity. Use Antigravity Automations / Copy Run Prompt to run with your connected GitHub account."
+            "gh CLI is not signed in outside Antigravity. Note: 'Scan Issues (Live)' still works standalone via GitHub's public REST API (10 req/min); Draft PR creation uses dontknowtoknown-creator inside Antigravity."
           );
         }
       });
@@ -505,18 +553,26 @@ async function handleAction(body) {
         const batch = (q.queries || []).slice(0, 2);
         pushLog(`Checking GitHub auth and running ${batch.length} query bucket(s) from cursor ${q.queryCursor}...`);
         const combined = [];
+        let usePublicRest = false;
         for (const spec of batch) {
-          pushLog(`Running gh search (${spec.language || "any"} / ${spec.label || "allowlist"})...`);
-          const res = await runGhAsync(spec.flags);
-          if (res.code !== 0) {
-            if (/auth login|not logged in/i.test(res.stderr + res.stdout)) {
-              throw new Error(
-                "GitHub CLI is not authenticated in this standalone browser session. Run the copied prompt inside Antigravity chat or Automations where your GitHub plugin account is connected."
-              );
+          if (!usePublicRest) {
+            pushLog(`Running gh search (${spec.language || "any"} / ${spec.label || "allowlist"})...`);
+            const res = await runGhAsync(spec.flags);
+            if (res.code === 0) {
+              const arr = JSON.parse(res.stdout || "[]");
+              pushLog(`  -> Found ${arr.length} raw open unassigned issue(s).`);
+              combined.push(...arr);
+              continue;
             }
-            throw new Error((res.stderr || res.stdout || "gh search failed").slice(0, 400));
+            if (/auth login|not logged in/i.test(res.stderr + res.stdout)) {
+              usePublicRest = true;
+              pushLog("gh CLI not authenticated standalone — switching to GitHub public REST API (read-only, no login needed).", "warn");
+            } else {
+              throw new Error((res.stderr || res.stdout || "gh search failed").slice(0, 400));
+            }
           }
-          const arr = JSON.parse(res.stdout || "[]");
+          pushLog(`Running public API search (${spec.language || "any"} / ${spec.label || "allowlist"})...`);
+          const arr = await searchIssuesPublicRest(spec);
           pushLog(`  -> Found ${arr.length} raw open unassigned issue(s).`);
           combined.push(...arr);
         }
