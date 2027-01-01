@@ -1,0 +1,13 @@
+# Private / local runtime state (never publish to GitHub)
+config.json
+ledger.json
+checkpoint.json
+runs/
+worktrees/
+*.tmp.*
+*.log
+.env
+.env.*
+node_modules/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,574 @@
+#!/usr/bin/env node
+/**
+ * server.mjs - Zero-dependency local web dashboard for github_issues_agent.
+ * Strictly binds to 127.0.0.1 with Host/Origin checks and per-session CSRF token.
+ */
+
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import crypto from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(__dirname, "..");
+const SCRIPT_PATH = path.join(ROOT_DIR, "scripts", "oss_agent.mjs");
+const CONFIG_PATH = path.join(ROOT_DIR, "config.json");
+const LEDGER_PATH = path.join(ROOT_DIR, "ledger.json");
+const CHECKPOINT_PATH = path.join(ROOT_DIR, "checkpoint.json");
+const RUNS_DIR = path.join(ROOT_DIR, "runs");
+const WORKTREES_DIR = path.join(ROOT_DIR, "worktrees");
+const INDEX_HTML_PATH = path.join(__dirname, "index.html");
+const PLUGIN_GH_CMD = path.join(
+  os.homedir(),
+  ".gemini",
+  "config",
+  "plugins",
+  "github",
+  "skills",
+  "github",
+  "scripts",
+  process.platform === "win32" ? "gh.cmd" : "gh"
+);
+const GH_CMD =
+  process.env.GH_CMD || (fs.existsSync(PLUGIN_GH_CMD) ? PLUGIN_GH_CMD : "gh");
+
+const HOST = "127.0.0.1";
+const PORT = Math.max(1024, Math.min(65535, parseInt(process.env.PORT || "4747", 10) || 4747));
+const CSRF_TOKEN = crypto.randomBytes(24).toString("hex");
+
+const RUN_PROMPT = [
+  `Read and follow ${ROOT_DIR}\\SKILL.md and ${ROOT_DIR}\\references\\confidence-rubric.md.`,
+  `Always run Step 0 (node "${SCRIPT_PATH}" checkpoint-show) first and resume exactly where the previous run left off.`,
+  `Invoke ${GH_CMD} directly for GitHub reads/writes, never mix gh.cmd and git on the same shell line, keep tests sandboxed, respect repository AI/assignment policies, enforce Stage 1 >= 80 and Stage 2 >= 90 with failing-before/passing-after repro tests and clean audit-diff, open Draft PRs only (--draft, Refs #<num>, transparent AI disclosure) within budget and when check-git-identity is valid, persist checkpoint updates at every phase, and save the dated report under ${RUNS_DIR}\\.`,
+].join(" ");
+
+const jobState = {
+  running: false,
+  action: null,
+  startedAt: null,
+  finishedAt: null,
+  exitCode: null,
+  logs: [],
+  child: null,
+};
+
+function pushLog(line, level = "info") {
+  const ts = new Date().toLocaleTimeString("en-GB", { hour12: false });
+  const text = String(line || "");
+  for (const part of text.split(/\r?\n/)) {
+    if (!part) continue;
+    jobState.logs.push({ ts, level, text: part.slice(0, 1000) });
+  }
+  if (jobState.logs.length > 400) {
+    jobState.logs.splice(0, jobState.logs.length - 400);
+  }
+}
+
+function readJsonSafe(filePath, fallback) {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+  fs.renameSync(tmp, filePath);
+}
+
+function runAgentCli(cliArgs) {
+  const res = spawnSync(process.execPath, [SCRIPT_PATH, ...cliArgs], {
+    cwd: ROOT_DIR,
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 20000,
+    env: { ...process.env, OSS_AGENT_STATE_DIR: ROOT_DIR },
+  });
+  const out = (res.stdout || "").trim();
+  const err = (res.stderr || "").trim();
+  if (res.status !== 0) {
+    throw new Error(err || out || `oss_agent exited with code ${res.status}`);
+  }
+  return out ? JSON.parse(out) : {};
+}
+
+function listRuns() {
+  if (!fs.existsSync(RUNS_DIR)) return [];
+  return fs
+    .readdirSync(RUNS_DIR)
+    .filter((f) => /^[A-Za-z0-9._-]+\.md$/.test(f))
+    .map((name) => {
+      const stat = fs.statSync(path.join(RUNS_DIR, name));
+      return {
+        name,
+        sizeBytes: stat.size,
+        modifiedAt: stat.mtime.toISOString(),
+      };
+    })
+    .sort((a, b) => Date.parse(b.modifiedAt) - Date.parse(a.modifiedAt));
+}
+
+function countWorktrees() {
+  if (!fs.existsSync(WORKTREES_DIR)) return 0;
+  return fs.readdirSync(WORKTREES_DIR).length;
+}
+
+function getFullState() {
+  let status = null;
+  let statusError = null;
+  try {
+    status = runAgentCli(["status"]);
+  } catch (err) {
+    statusError = err.message;
+  }
+  return {
+    rootDir: ROOT_DIR,
+    host: `http://${HOST}:${PORT}`,
+    status,
+    statusError,
+    config: readJsonSafe(CONFIG_PATH, {}),
+    checkpoint: readJsonSafe(CHECKPOINT_PATH, {}),
+    ledger: readJsonSafe(LEDGER_PATH, { issues: {}, repoCooldowns: {}, prHistory: [] }),
+    runs: listRuns(),
+    worktreeCount: countWorktrees(),
+    runPrompt: RUN_PROMPT,
+    job: {
+      running: jobState.running,
+      action: jobState.action,
+      startedAt: jobState.startedAt,
+      finishedAt: jobState.finishedAt,
+      exitCode: jobState.exitCode,
+      logs: jobState.logs,
+    },
+  };
+}
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(body);
+}
+
+function isAllowedHost(hostHeader) {
+  if (!hostHeader) return false;
+  const h = hostHeader.toLowerCase();
+  return h === `127.0.0.1:${PORT}` || h === `localhost:${PORT}`;
+}
+
+function isAllowedOrigin(originHeader) {
+  if (!originHeader) return true;
+  const o = originHeader.toLowerCase();
+  return o === `http://127.0.0.1:${PORT}` || o === `http://localhost:${PORT}`;
+}
+
+function readBody(req, maxBytes = 256 * 1024) {
+  return new Promise((resolve, reject) => {
+    let total = 0;
+    const chunks = [];
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error("Request body too large."));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      const txt = Buffer.concat(chunks).toString("utf8");
+      if (!txt) return resolve({});
+      try {
+        resolve(JSON.parse(txt));
+      } catch {
+        reject(new Error("Invalid JSON body."));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function validateAndMergeConfig(existing, incoming) {
+  const next = { ...existing };
+  const listFields = [
+    "languages",
+    "preferLanguages",
+    "searchLabels",
+    "allowlistRepos",
+    "denylistRepos",
+    "allowedLicenses",
+  ];
+  for (const field of listFields) {
+    if (field in incoming) {
+      if (!Array.isArray(incoming[field])) {
+        throw new Error(`Field "${field}" must be an array of strings.`);
+      }
+      next[field] = incoming[field]
+        .map((v) => String(v).trim())
+        .filter(Boolean);
+    }
+  }
+  const intBounds = {
+    minStars: [0, 1000000],
+    maxStars: [1, 5000000],
+    maxRepoInactiveDays: [1, 3650],
+    maxIssueComments: [0, 200],
+    maxIssueAgeDays: [1, 3650],
+    maxIssuesPerRepoPerRun: [1, 10],
+    stage1MinConfidence: [1, 100],
+    stage2MinConfidence: [1, 100],
+    maxDeepEvaluationsPerRun: [1, 30],
+    maxDraftPrsPerRun: [1, 10],
+    maxDraftPrsPerDay: [0, 10],
+    maxDraftPrsPer7Days: [0, 30],
+    repoCooldownDays: [0, 365],
+    retryBlockedIssueDays: [0, 365],
+    maxFilesChanged: [1, 50],
+    maxDiffLines: [10, 2000],
+  };
+  for (const [field, [min, max]] of Object.entries(intBounds)) {
+    if (field in incoming) {
+      const n = Number(incoming[field]);
+      if (!Number.isFinite(n) || !Number.isInteger(n) || n < min || n > max) {
+        throw new Error(`Field "${field}" must be an integer between ${min} and ${max}.`);
+      }
+      next[field] = n;
+    }
+  }
+  if (next.minStars > next.maxStars) {
+    throw new Error("minStars cannot be greater than maxStars.");
+  }
+  if ("includeAnyInstalledLanguage" in incoming) {
+    next.includeAnyInstalledLanguage = Boolean(incoming.includeAnyInstalledLanguage);
+  }
+  if ("paused" in incoming) {
+    next.paused = Boolean(incoming.paused);
+  }
+  if ("gitAuthorName" in incoming) {
+    next.gitAuthorName = String(incoming.gitAuthorName || "").trim();
+  }
+  if ("gitAuthorEmail" in incoming) {
+    const email = String(incoming.gitAuthorEmail || "").trim();
+    if (email && !/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(email)) {
+      throw new Error(`Invalid gitAuthorEmail: "${email}"`);
+    }
+    next.gitAuthorEmail = email;
+  }
+  if ("disclosureFooter" in incoming) {
+    next.disclosureFooter = String(incoming.disclosureFooter || "").trim();
+  }
+  next.stateDir = ROOT_DIR;
+  return next;
+}
+
+function quoteCmdArg(arg) {
+  const s = String(arg);
+  if (/[\r\n]/.test(s)) throw new Error("Newline disallowed in argument.");
+  if (/^[A-Za-z0-9_./:=,@%+-]+$/.test(s)) return s;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+function runGhAsync(ghArgs) {
+  return new Promise((resolve, reject) => {
+    const cmdLine = [quoteCmdArg(GH_CMD), ...ghArgs.map(quoteCmdArg)].join(" ");
+    const child = spawn("cmd.exe", ["/d", "/s", "/c", `"${cmdLine}"`], {
+      cwd: ROOT_DIR,
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+      env: { ...process.env, GH_PAGER: "cat", NO_COLOR: "1" },
+    });
+    jobState.child = child;
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+    child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+    child.on("error", (err) => {
+      jobState.child = null;
+      reject(err);
+    });
+    child.on("close", (code) => {
+      jobState.child = null;
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+function startBackgroundJob(actionName, fn) {
+  if (jobState.running) {
+    throw new Error(`Another job (${jobState.action}) is already running.`);
+  }
+  jobState.running = true;
+  jobState.action = actionName;
+  jobState.startedAt = new Date().toISOString();
+  jobState.finishedAt = null;
+  jobState.exitCode = null;
+  pushLog(`=== Started: ${actionName} ===`, "accent");
+
+  Promise.resolve()
+    .then(fn)
+    .then(() => {
+      jobState.exitCode = 0;
+      pushLog(`=== Completed: ${actionName} ===`, "ok");
+    })
+    .catch((err) => {
+      jobState.exitCode = 1;
+      pushLog(`Error: ${err.message}`, "error");
+      pushLog(`=== Failed: ${actionName} ===`, "error");
+    })
+    .finally(() => {
+      jobState.running = false;
+      jobState.child = null;
+      jobState.finishedAt = new Date().toISOString();
+    });
+}
+
+async function handleAction(body) {
+  const action = String(body.action || "");
+  switch (action) {
+    case "pause": {
+      const cfg = readJsonSafe(CONFIG_PATH, {});
+      cfg.paused = true;
+      writeJsonAtomic(CONFIG_PATH, cfg);
+      pushLog("Agent PAUSED (checkpoint preserved).");
+      return { ok: true, message: "Agent paused. Current checkpoint is preserved." };
+    }
+    case "resume": {
+      const cfg = readJsonSafe(CONFIG_PATH, {});
+      cfg.paused = false;
+      writeJsonAtomic(CONFIG_PATH, cfg);
+      pushLog("Agent RESUMED (ready to continue from checkpoint).");
+      return { ok: true, message: "Agent resumed and ready to continue." };
+    }
+    case "preflight": {
+      const budget = runAgentCli(["check-budget"]);
+      const identity = runAgentCli(["check-git-identity"]);
+      const cp = runAgentCli(["checkpoint-show"]);
+      pushLog(`Preflight budget allowed=${budget.allowed} (${budget.draftPrsLast24Hours}/${budget.maxDraftPrsPerDay} today, ${budget.draftPrsLast7Days}/${budget.maxDraftPrsPer7Days} 7d)`);
+      pushLog(`Identity: ${identity.name} <${identity.email}> [${identity.source}] valid=${identity.valid}`);
+      pushLog(`Checkpoint: active=${cp.active}, phase=${cp.phase}, queryCursor=${cp.queryCursor}, remaining=${cp.shortlist?.length || 0}`);
+      if (budget.reasons?.length) pushLog(`Budget notes: ${budget.reasons.join(" | ")}`, "warn");
+      if (identity.problems?.length) pushLog(`Identity issues: ${identity.problems.join(" | ")}`, "error");
+      return { ok: true, message: "Preflight completed.", data: { budget, identity, cp } };
+    }
+    case "queries": {
+      const q = runAgentCli(["queries"]);
+      pushLog(`Next queries (cursor ${q.queryCursor} -> ${q.nextQueryCursor} of ${q.totalQueryBuckets}):`);
+      for (const spec of q.queries || []) {
+        pushLog(`  [${spec.source}] lang=${spec.language || "any"} label="${spec.label || "-"}"`);
+      }
+      return { ok: true, message: `Loaded ${q.queries?.length || 0} rotated search queries.`, data: q };
+    }
+    case "cleanup-worktrees": {
+      const res = runAgentCli(["cleanup-worktrees"]);
+      pushLog(`Cleaned ${res.removed.length} item(s) from worktrees\\.`);
+      return { ok: true, message: `Cleaned ${res.removed.length} item(s) from worktrees\\.`, data: res };
+    }
+    case "reset-cursor": {
+      const cp = readJsonSafe(CHECKPOINT_PATH, {});
+      cp.queryCursor = 0;
+      cp.updatedAt = new Date().toISOString();
+      writeJsonAtomic(CHECKPOINT_PATH, cp);
+      pushLog("Search queryCursor reset to 0.");
+      return { ok: true, message: "Search query cursor reset to 0." };
+    }
+    case "clear-checkpoint": {
+      const res = runAgentCli(["checkpoint-clear", "--summary", "Cleared via web dashboard"]);
+      pushLog(`Checkpoint cleared. Next queryCursor=${res.checkpoint?.queryCursor ?? 0}.`);
+      return { ok: true, message: "Active checkpoint cleared.", data: res };
+    }
+    case "delete-ledger-entry": {
+      const issueKey = String(body.issue || "").trim();
+      if (!issueKey) throw new Error("Missing issue key.");
+      const ledger = readJsonSafe(LEDGER_PATH, { issues: {}, repoCooldowns: {}, prHistory: [] });
+      if (!ledger.issues || !(issueKey in ledger.issues)) {
+        throw new Error(`Issue "${issueKey}" not found in ledger.`);
+      }
+      delete ledger.issues[issueKey];
+      ledger.updatedAt = new Date().toISOString();
+      writeJsonAtomic(LEDGER_PATH, ledger);
+      pushLog(`Removed ledger entry: ${issueKey}`);
+      return { ok: true, message: `Removed ${issueKey} from ledger.` };
+    }
+    case "reset-ledger": {
+      writeJsonAtomic(LEDGER_PATH, {
+        version: 1,
+        issues: {},
+        repoCooldowns: {},
+        prHistory: [],
+        updatedAt: new Date().toISOString(),
+      });
+      pushLog("Ledger reset to empty.", "warn");
+      return { ok: true, message: "Ledger reset." };
+    }
+    case "open-runs": {
+      fs.mkdirSync(RUNS_DIR, { recursive: true });
+      spawn("explorer.exe", [RUNS_DIR], { detached: true, stdio: "ignore" }).unref();
+      pushLog(`Opened runs folder: ${RUNS_DIR}`);
+      return { ok: true, message: "Opened runs folder in File Explorer." };
+    }
+    case "check-gh-auth": {
+      startBackgroundJob("check-gh-auth", async () => {
+        const res = await runGhAsync(["auth", "status"]);
+        if (res.stdout) pushLog(res.stdout);
+        if (res.stderr) pushLog(res.stderr, res.code === 0 ? "info" : "warn");
+        if (res.code !== 0) {
+          throw new Error(
+            "GitHub CLI is not authenticated outside Antigravity. Use Antigravity Automations / Copy Run Prompt to run with your connected GitHub account."
+          );
+        }
+      });
+      return { ok: true, message: "Checking GitHub auth in Console..." };
+    }
+    case "scan-live": {
+      const cfg = readJsonSafe(CONFIG_PATH, {});
+      if (cfg.paused) {
+        throw new Error("Agent is paused. Click Resume before scanning.");
+      }
+      startBackgroundJob("scan-live", async () => {
+        const q = runAgentCli(["queries"]);
+        const batch = (q.queries || []).slice(0, 2);
+        pushLog(`Checking GitHub auth and running ${batch.length} query bucket(s) from cursor ${q.queryCursor}...`);
+        const combined = [];
+        for (const spec of batch) {
+          pushLog(`Running gh search (${spec.language || "any"} / ${spec.label || "allowlist"})...`);
+          const res = await runGhAsync(spec.flags);
+          if (res.code !== 0) {
+            if (/auth login|not logged in/i.test(res.stderr + res.stdout)) {
+              throw new Error(
+                "GitHub CLI is not authenticated in this standalone browser session. Run the copied prompt inside Antigravity chat or Automations where your GitHub plugin account is connected."
+              );
+            }
+            throw new Error((res.stderr || res.stdout || "gh search failed").slice(0, 400));
+          }
+          const arr = JSON.parse(res.stdout || "[]");
+          pushLog(`  -> Found ${arr.length} raw open unassigned issue(s).`);
+          combined.push(...arr);
+        }
+        fs.mkdirSync(WORKTREES_DIR, { recursive: true });
+        const searchFile = path.join(WORKTREES_DIR, "_dashboard_search.json");
+        const shortlistFile = path.join(WORKTREES_DIR, "_dashboard_shortlist.json");
+        writeJsonAtomic(searchFile, combined);
+        const filtered = runAgentCli(["filter-search", "--input", searchFile, "--limit", "10"]);
+        pushLog(`Filtered: ${filtered.shortlistCount} shortlisted, ${filtered.skippedCount} skipped.`);
+        if (filtered.shortlist && filtered.shortlist.length > 0) {
+          writeJsonAtomic(shortlistFile, filtered.shortlist);
+          runAgentCli([
+            "checkpoint-save",
+            "--phase",
+            "stage1_inspect",
+            "--query-cursor",
+            String(q.nextQueryCursor ?? 0),
+            "--shortlist-file",
+            shortlistFile,
+          ]);
+          for (const item of filtered.shortlist) {
+            pushLog(`  + ${item.issue}: ${item.title}`);
+          }
+          pushLog("Saved shortlist to checkpoint.json — ready to continue inside Antigravity.");
+        } else {
+          pushLog("No new eligible candidates in this query batch.", "warn");
+        }
+      });
+      return { ok: true, message: "Live discovery started — watch Console for results." };
+    }
+    case "stop-job": {
+      if (!jobState.running || !jobState.child) {
+        return { ok: true, message: "No active job to stop." };
+      }
+      jobState.child.kill("SIGTERM");
+      pushLog(`Stop signal sent to ${jobState.action}.`, "warn");
+      return { ok: true, message: `Stopping ${jobState.action}...` };
+    }
+    default:
+      throw new Error(`Unknown action: "${action}"`);
+  }
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    if (!isAllowedHost(req.headers.host)) {
+      res.writeHead(403, { "Content-Type": "text/plain" });
+      return res.end("Forbidden host.");
+    }
+    const url = new URL(req.url || "/", `http://${HOST}:${PORT}`);
+
+    if (req.method === "GET" && url.pathname === "/") {
+      const html = fs
+        .readFileSync(INDEX_HTML_PATH, "utf8")
+        .replace("__CSRF_TOKEN__", CSRF_TOKEN);
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      return res.end(html);
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/state") {
+      return sendJson(res, 200, getFullState());
+    }
+
+    if (req.method === "GET" && url.pathname.startsWith("/api/runs/")) {
+      const name = decodeURIComponent(url.pathname.slice("/api/runs/".length));
+      if (!/^[A-Za-z0-9._-]+\.md$/.test(name)) {
+        return sendJson(res, 400, { ok: false, error: "Invalid report filename." });
+      }
+      const full = path.join(RUNS_DIR, name);
+      if (!fs.existsSync(full)) {
+        return sendJson(res, 404, { ok: false, error: "Report not found." });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        name,
+        content: fs.readFileSync(full, "utf8"),
+      });
+    }
+
+    if (req.method === "POST") {
+      if (!isAllowedOrigin(req.headers.origin)) {
+        return sendJson(res, 403, { ok: false, error: "Forbidden origin." });
+      }
+      if (req.headers["x-dashboard-token"] !== CSRF_TOKEN) {
+        return sendJson(res, 403, { ok: false, error: "Invalid dashboard CSRF token." });
+      }
+      const body = await readBody(req);
+
+      if (url.pathname === "/api/config") {
+        const existing = readJsonSafe(CONFIG_PATH, {});
+        const updated = validateAndMergeConfig(existing, body);
+        writeJsonAtomic(CONFIG_PATH, updated);
+        pushLog("Saved updated config.json.");
+        return sendJson(res, 200, {
+          ok: true,
+          message: "Configuration saved.",
+          config: updated,
+        });
+      }
+
+      if (url.pathname === "/api/action") {
+        const result = await handleAction(body);
+        return sendJson(res, 200, result);
+      }
+    }
+
+    sendJson(res, 404, { ok: false, error: "Not found." });
+  } catch (err) {
+    sendJson(res, 400, { ok: false, error: err.message });
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  pushLog(`Dashboard ready at http://${HOST}:${PORT} (root: ${ROOT_DIR})`);
+  console.log(`GitHub Issues Agent Dashboard running at http://${HOST}:${PORT}`);
+  console.log(`Press Ctrl+C to stop.`);
+});

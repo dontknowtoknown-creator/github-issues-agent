@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "stateDir": ".",
+  "languages": [
+    "python",
+    "javascript",
+    "typescript"
+  ],
+  "preferLanguages": [
+    "python"
+  ],
+  "includeAnyInstalledLanguage": true,
+  "searchLabels": [
+    "good first issue",
+    "help wanted",
+    "bug"
+  ],
+  "allowlistRepos": [],
+  "denylistRepos": [],
+  "minStars": 50,
+  "maxStars": 100000,
+  "maxRepoInactiveDays": 180,
+  "maxIssueComments": 15,
+  "maxIssueAgeDays": 365,
+  "maxIssuesPerRepoPerRun": 2,
+  "allowedLicenses": [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MPL-2.0",
+    "0BSD",
+    "Unlicense"
+  ],
+  "stage1MinConfidence": 80,
+  "stage2MinConfidence": 90,
+  "maxDeepEvaluationsPerRun": 5,
+  "maxDraftPrsPerRun": 1,
+  "maxDraftPrsPerDay": 1,
+  "maxDraftPrsPer7Days": 2,
+  "repoCooldownDays": 14,
+  "retryBlockedIssueDays": 30,
+  "maxFilesChanged": 8,
+  "maxDiffLines": 250,
+  "paused": false,
+  "gitAuthorName": "",
+  "gitAuthorEmail": "",
+  "disclosureFooter": "Disclosure: This Draft PR was prepared with automated AI assistance after verifying a reproduction test and relevant local tests. Please review carefully and feel free to close if it does not match project preferences."
+}
