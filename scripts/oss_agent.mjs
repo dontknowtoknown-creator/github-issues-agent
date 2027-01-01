@@ -59,6 +59,7 @@ const DEFAULT_CONFIG = {
   maxIssueComments: 15,
   maxIssueAgeDays: 365,
   maxIssuesPerRepoPerRun: 2,
+  skipDocsOnly: true,
   allowedLicenses: [
     "MIT",
     "Apache-2.0",
@@ -153,6 +154,19 @@ const BAD_LABELS = new Set([
 ]);
 
 const CONTEST_LABEL_REGEX = /\b(?:wocs|swoc\d*|gssoc\d*|hacktoberfest|iwoc\d*)\b/i;
+
+const DOCS_ONLY_LABELS = new Set([
+  "documentation",
+  "docs",
+  "doc",
+  "translation",
+  "translations",
+  "typo",
+  "good-first-doc",
+]);
+
+const DOCS_ONLY_TITLE_REGEX =
+  /^\s*(?:docs?(?:\([^)]*\))?:|document\s+|readme:|update\s+(?:readme|docs|documentation)|add\s+(?:docs|documentation|an?\s+example\s+for)|show\s+.*readme|translate\b|translation\b)/i;
 
 const AI_BAN_PATTERNS = [
   /\b(?:no|ban(?:ned|ning)?|prohibit(?:ed|s)?|forbid(?:den|s)?|disallow(?:ed|s)?|do not (?:accept|allow|submit|open|use)|don't (?:accept|allow|submit|open|use)|reject(?:ed|s)?)\b[^.\n]{0,45}\b(?:ai|llm|llms|chatgpt|claude|copilot|gemini|generative ai|ai[- ]generated|ai[- ]assisted|machine[- ]generated)\b[^.\n]{0,30}\b(?:prs?|pull requests?|contributions?|patches?|submissions?|code)?/i,
@@ -916,6 +930,7 @@ function cmdQueries(args) {
 
   for (const label of config.searchLabels || []) {
     for (const lang of langs) {
+      const searchSort = label === "bug" ? "reactions-+1" : "reactions-+1";
       queries.push({
         source: "search",
         language: lang,
@@ -931,10 +946,8 @@ function cmdQueries(args) {
           lang,
           "--label",
           label,
-          "--updated",
-          `>=${updatedAfter}`,
           "--sort",
-          "updated",
+          searchSort,
           "--limit",
           "15",
           "--json",
@@ -961,10 +974,8 @@ function cmdQueries(args) {
         "--archived=false",
         "--label",
         "good first issue",
-        "--updated",
-        `>=${updatedAfter}`,
         "--sort",
-        "updated",
+        "reactions-+1",
         "--limit",
         "15",
         "--json",
@@ -1091,6 +1102,14 @@ function cmdFilterSearch(args) {
     if (badLabels.length > 0) {
       skipped.push({ issue: key, reason: `bad_labels:${badLabels.join(",")}` });
       continue;
+    }
+    if (config.skipDocsOnly !== false) {
+      const hasBugOrCodeLabel = labelNames.some((l) => l === "bug" || l === "defect");
+      const hasDocsLabel = labelNames.some((l) => DOCS_ONLY_LABELS.has(l));
+      if (!hasBugOrCodeLabel && (hasDocsLabel || DOCS_ONLY_TITLE_REGEX.test(item.title || ""))) {
+        skipped.push({ issue: key, reason: "docs_only_issue" });
+        continue;
+      }
     }
     const commentsCount = item.commentsCount ?? item.comments ?? 0;
     if (commentsCount > config.maxIssueComments) {
@@ -1230,14 +1249,21 @@ function cmdScoreIssue(args) {
   }
 
   let openPrRefs = 0;
+  let mergedPrRefs = 0;
   let closedPrRefs = 0;
   for (const ev of Array.isArray(timeline) ? timeline : []) {
     if (ev.event === "cross-referenced" && ev.source?.issue?.pull_request) {
-      if (ev.source.issue.state === "open") openPrRefs++;
-      else closedPrRefs++;
+      if (ev.source.issue.state === "open") {
+        openPrRefs++;
+      } else if (ev.source.issue.pull_request.merged_at) {
+        mergedPrRefs++;
+      } else {
+        closedPrRefs++;
+      }
     }
   }
   if (openPrRefs > 0) hardBlocks.push(`open_cross_referenced_pr:${openPrRefs}`);
+  if (mergedPrRefs > 0) hardBlocks.push(`already_fixed_by_merged_pr:${mergedPrRefs}`);
   if (closedPrRefs > 0) softWarnings.push(`closed_pr_history:${closedPrRefs}`);
 
   const signals = analyzeIssueSignals(issue, comments);
@@ -1313,6 +1339,7 @@ function cmdScoreIssue(args) {
         signals: {
           ...signals,
           openPrRefs,
+          mergedPrRefs,
           closedPrRefs,
         },
         policyFilesChecked: policyResult?.filesChecked || [],

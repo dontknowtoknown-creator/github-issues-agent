@@ -372,9 +372,29 @@ function buildRestSearchQuery(spec) {
   return parts.join(" ");
 }
 
+async function fetchRepoStarsPublic(ownerRepo, cache) {
+  if (cache.has(ownerRepo)) return cache.get(ownerRepo);
+  try {
+    const resp = await fetch(`https://api.github.com/repos/${ownerRepo}`, {
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": "github-issues-agent-dashboard",
+      },
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const stars = Number.isFinite(data.stargazers_count) ? data.stargazers_count : null;
+    cache.set(ownerRepo, stars);
+    return stars;
+  } catch {
+    return null;
+  }
+}
+
 async function searchIssuesPublicRest(spec) {
   const q = buildRestSearchQuery(spec);
-  const apiUrl = `https://api.github.com/search/issues?q=${encodeURIComponent(q)}&sort=updated&order=desc&per_page=15`;
+  const sort = spec.flags?.includes("reactions-+1") ? "reactions-+1" : "updated";
+  const apiUrl = `https://api.github.com/search/issues?q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}&order=desc&per_page=15`;
   const resp = await fetch(apiUrl, {
     headers: {
       Accept: "application/vnd.github+json",
@@ -580,10 +600,27 @@ async function handleAction(body) {
         const searchFile = path.join(WORKTREES_DIR, "_dashboard_search.json");
         const shortlistFile = path.join(WORKTREES_DIR, "_dashboard_shortlist.json");
         writeJsonAtomic(searchFile, combined);
-        const filtered = runAgentCli(["filter-search", "--input", searchFile, "--limit", "10"]);
-        pushLog(`Filtered: ${filtered.shortlistCount} shortlisted, ${filtered.skippedCount} skipped.`);
-        if (filtered.shortlist && filtered.shortlist.length > 0) {
-          writeJsonAtomic(shortlistFile, filtered.shortlist);
+        const filtered = runAgentCli(["filter-search", "--input", searchFile, "--limit", "12"]);
+        let shortlisted = filtered.shortlist || [];
+        // Pre-filter repos below minStars so tiny 0-2 star repos don't crowd the shortlist
+        const minStars = Number(cfg.minStars ?? 50);
+        if (usePublicRest && minStars > 0 && shortlisted.length > 0) {
+          const starCache = new Map();
+          const kept = [];
+          for (const item of shortlisted) {
+            if (item.isAllowlisted) { kept.push(item); continue; }
+            const stars = await fetchRepoStarsPublic(item.ownerRepo, starCache);
+            if (stars !== null && stars < minStars) {
+              pushLog(`  - Skipped ${item.issue} (${stars} stars < min ${minStars}).`, "warn");
+              continue;
+            }
+            kept.push(item);
+          }
+          shortlisted = kept;
+        }
+        pushLog(`Filtered: ${shortlisted.length} shortlisted, ${filtered.skippedCount} skipped.`);
+        if (shortlisted.length > 0) {
+          writeJsonAtomic(shortlistFile, shortlisted);
           runAgentCli([
             "checkpoint-save",
             "--phase",
@@ -593,7 +630,7 @@ async function handleAction(body) {
             "--shortlist-file",
             shortlistFile,
           ]);
-          for (const item of filtered.shortlist) {
+          for (const item of shortlisted) {
             pushLog(`  + ${item.issue}: ${item.title}`);
           }
           pushLog("Saved shortlist to checkpoint.json — ready to continue inside Antigravity.");
