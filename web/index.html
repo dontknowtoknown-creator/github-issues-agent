@@ -330,13 +330,14 @@
             <label>Min Stars<input id="cfg-minStars" type="number" min="0" /></label>
             <label>Max Stars<input id="cfg-maxStars" type="number" min="1" /></label>
             <label>Max Repo Inactive Days<input id="cfg-maxRepoInactiveDays" type="number" min="1" /></label>
-            <label>Max Draft PRs / Day<input id="cfg-maxDraftPrsPerDay" type="number" min="0" max="10" /></label>
-            <label>Max Draft PRs / 7 Days<input id="cfg-maxDraftPrsPer7Days" type="number" min="0" max="30" /></label>
+            <label>Max Draft PRs / Day<input id="cfg-maxDraftPrsPerDay" type="number" min="0" max="9999" /></label>
+            <label>Max Draft PRs / 7 Days<input id="cfg-maxDraftPrsPer7Days" type="number" min="0" max="9999" /></label>
             <label>Repo Cooldown Days<input id="cfg-repoCooldownDays" type="number" min="0" /></label>
             <label>Max Files Changed<input id="cfg-maxFilesChanged" type="number" min="1" max="50" /></label>
             <label>Max Diff Lines<input id="cfg-maxDiffLines" type="number" min="10" max="2000" /></label>
             <label class="checkbox-row"><input id="cfg-includeAnyInstalledLanguage" type="checkbox" /> Include any installed language</label>
             <label class="checkbox-row"><input id="cfg-paused" type="checkbox" /> Agent paused</label>
+            <label class="checkbox-row"><input id="cfg-unlimitedBudget" type="checkbox" /> Unlimited Draft PR budget</label>
           </div>
           <label style="margin-top:12px;">Draft PR Disclosure Footer<textarea id="cfg-disclosureFooter"></textarea></label>
         </div>
@@ -531,6 +532,7 @@
       }
       $("cfg-includeAnyInstalledLanguage").checked = Boolean(cfg.includeAnyInstalledLanguage);
       $("cfg-paused").checked = Boolean(cfg.paused);
+      $("cfg-unlimitedBudget").checked = Boolean(cfg.unlimitedBudget);
       $("cfg-disclosureFooter").value = cfg.disclosureFooter || "";
       $("cfg-raw").value = JSON.stringify(cfg, null, 2);
     }
@@ -566,6 +568,7 @@
             maxDiffLines: Number($("cfg-maxDiffLines").value),
             includeAnyInstalledLanguage: $("cfg-includeAnyInstalledLanguage").checked,
             paused: $("cfg-paused").checked,
+            unlimitedBudget: $("cfg-unlimitedBudget").checked,
             disclosureFooter: $("cfg-disclosureFooter").value.trim(),
           };
         }
@@ -879,8 +882,10 @@
         : (id.problems || []).join("; ");
 
       const b = st.budget || {};
-      $("kpi-budget").textContent = (b.draftPrsLast24Hours ?? 0) + "/" + (b.maxDraftPrsPerDay ?? 1) + " today · " + (b.draftPrsLast7Days ?? 0) + "/" + (b.maxDraftPrsPer7Days ?? 2) + " 7d";
-      $("kpi-budget-sub").textContent = b.allowed ? "Budget available" : (b.reasons || []).join(" | ");
+      $("kpi-budget").textContent = b.unlimitedBudget
+        ? ((b.draftPrsLast24Hours ?? 0) + " today · ∞ unlimited")
+        : ((b.draftPrsLast24Hours ?? 0) + "/" + (b.maxDraftPrsPerDay ?? 1) + " today · " + (b.draftPrsLast7Days ?? 0) + "/" + (b.maxDraftPrsPer7Days ?? 2) + " 7d");
+      $("kpi-budget-sub").textContent = b.allowed ? (b.unlimitedBudget ? "No daily/weekly PR cap (confidence gates still on)" : "Budget available") : (b.reasons || []).join(" | ");
 
       $("kpi-cp").textContent = cp.active ? cp.phase : "idle";
       $("kpi-cp-sub").textContent = "cursor=" + (cp.queryCursor ?? 0) + " · shortlist=" + (cp.shortlist?.length || 0) + " · worktrees=" + (state.worktreeCount || 0);

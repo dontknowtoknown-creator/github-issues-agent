@@ -345,9 +345,9 @@ function validateAndMergeConfig(existing, incoming) {
     stage1MinConfidence: [1, 100],
     stage2MinConfidence: [1, 100],
     maxDeepEvaluationsPerRun: [1, 30],
-    maxDraftPrsPerRun: [1, 10],
-    maxDraftPrsPerDay: [0, 10],
-    maxDraftPrsPer7Days: [0, 30],
+    maxDraftPrsPerRun: [1, 9999],
+    maxDraftPrsPerDay: [0, 9999],
+    maxDraftPrsPer7Days: [0, 9999],
     repoCooldownDays: [0, 365],
     retryBlockedIssueDays: [0, 365],
     maxFilesChanged: [1, 50],
@@ -370,6 +370,9 @@ function validateAndMergeConfig(existing, incoming) {
   }
   if ("paused" in incoming) {
     next.paused = Boolean(incoming.paused);
+  }
+  if ("unlimitedBudget" in incoming) {
+    next.unlimitedBudget = Boolean(incoming.unlimitedBudget);
   }
   if ("gitAuthorName" in incoming) {
     next.gitAuthorName = String(incoming.gitAuthorName || "").trim();

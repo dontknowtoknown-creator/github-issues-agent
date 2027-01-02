@@ -81,6 +81,7 @@ const DEFAULT_CONFIG = {
   maxFilesChanged: 8,
   maxDiffLines: 250,
   paused: false,
+  unlimitedBudget: false,
   gitAuthorName: "",
   gitAuthorEmail: "",
   disclosureFooter:
@@ -444,32 +445,36 @@ function computeBudget(config, ledger) {
   if (config.paused) {
     reasons.push("Agent is paused via config.json / dashboard.");
   }
-  if (draftPrsLast24Hours >= config.maxDraftPrsPerDay) {
+  const unlimited = Boolean(config.unlimitedBudget);
+  if (!unlimited && draftPrsLast24Hours >= config.maxDraftPrsPerDay) {
     reasons.push(
       `Daily Draft PR limit reached (${draftPrsLast24Hours}/${config.maxDraftPrsPerDay}).`
     );
   }
-  if (draftPrsLast7Days >= config.maxDraftPrsPer7Days) {
+  if (!unlimited && draftPrsLast7Days >= config.maxDraftPrsPer7Days) {
     reasons.push(
       `7-day Draft PR limit reached (${draftPrsLast7Days}/${config.maxDraftPrsPer7Days}).`
     );
   }
 
   const activeRepoCooldowns = {};
-  const cooldownMs = (config.repoCooldownDays || 14) * dayMs;
-  for (const [repo, iso] of Object.entries(ledger.repoCooldowns || {})) {
-    const ts = Date.parse(iso);
-    if (Number.isFinite(ts) && now - ts < cooldownMs) {
-      activeRepoCooldowns[repo] = {
-        lastPrAt: iso,
-        daysLeft: Math.ceil((cooldownMs - (now - ts)) / dayMs),
-      };
+  const cooldownMs = (config.repoCooldownDays || 0) * dayMs;
+  if (!unlimited && cooldownMs > 0) {
+    for (const [repo, iso] of Object.entries(ledger.repoCooldowns || {})) {
+      const ts = Date.parse(iso);
+      if (Number.isFinite(ts) && now - ts < cooldownMs) {
+        activeRepoCooldowns[repo] = {
+          lastPrAt: iso,
+          daysLeft: Math.ceil((cooldownMs - (now - ts)) / dayMs),
+        };
+      }
     }
   }
 
   return {
     allowed: reasons.length === 0,
     paused: Boolean(config.paused),
+    unlimitedBudget: unlimited,
     reasons,
     draftPrsLast24Hours,
     maxDraftPrsPerDay: config.maxDraftPrsPerDay,
