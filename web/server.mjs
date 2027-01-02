@@ -236,6 +236,7 @@ function getFullState() {
   const checkpoint = readJsonSafe(CHECKPOINT_PATH, {});
   const ledger = readJsonSafe(LEDGER_PATH, { issues: {}, repoCooldowns: {}, prHistory: [] });
   return {
+    serverVersion: "2.1",
     rootDir: ROOT_DIR,
     host: `http://${HOST}:${PORT}`,
     status,

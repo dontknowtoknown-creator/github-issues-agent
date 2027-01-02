@@ -440,6 +440,23 @@
   </div>
 
   <div class="toast" id="toast"></div>
+  <div id="solve-modal" style="display:none;position:fixed;inset:0;z-index:80;background:rgba(5,8,14,0.78);place-items:center;padding:20px;">
+    <div class="card" style="max-width:720px;width:100%;box-shadow:0 20px 60px rgba(0,0,0,0.65);border-color:rgba(91,140,255,0.45);">
+      <div class="section-title">
+        <span id="solve-modal-title">Ready to Solve</span>
+        <button class="sm" id="solve-modal-close">Close</button>
+      </div>
+      <div id="solve-modal-note" class="hint-box" style="margin-top:0;margin-bottom:10px;"></div>
+      <textarea id="solve-modal-prompt" readonly style="width:100%;min-height:145px;margin-bottom:10px;"></textarea>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+        <button class="sm primary" id="solve-modal-copy">Copy Prompt Again</button>
+        <button class="sm" id="solve-modal-done">Done</button>
+      </div>
+    </div>
+  </div>
+  <div id="stale-banner" style="display:none;position:fixed;top:0;left:0;right:0;z-index:90;background:#b42318;color:#fff;padding:10px 18px;font-size:13px;font-weight:600;text-align:center;">
+    An older dashboard server is still running on port 4747. Close the old black dashboard window and double-click <code>start_dashboard.cmd</code> to restart it so all Solve buttons work!
+  </div>
 
   <script>
     const CSRF = "__CSRF_TOKEN__";
@@ -448,6 +465,8 @@
     let configDirty = false;
     let selectedRun = null;
     let toastTimer = null;
+    let lastPipeHash = "";
+    const EXPECTED_SERVER_VERSION = "2.1";
 
     const $ = (id) => document.getElementById(id);
 
@@ -620,14 +639,36 @@
       }
     }
 
+    function openSolveModal(title, note, promptText) {
+      $("solve-modal-title").textContent = title;
+      $("solve-modal-note").textContent = note;
+      $("solve-modal-prompt").value = promptText || "";
+      $("solve-modal").style.display = "grid";
+      if (promptText) {
+        $("solve-modal-prompt").focus();
+        $("solve-modal-prompt").select();
+      }
+    }
+
     async function solveIssue(issue = "", title = "") {
       try {
         const res = await apiPost("/api/action", { action: "solve-issue", issue, title });
-        if (res.prompt) await copyText(res.prompt);
-        showToast(res.message || "Solve prompt copied!", res.budgetAllowed === false ? "error" : "ok");
+        const copied = res.prompt ? await copyText(res.prompt) : false;
+        const budgetNote = res.budgetAllowed === false
+          ? "Note: PR budget currently blocked (" + (res.budgetReasons || []).join("; ") + "). You can still prepare/verify locally, or wait for the daily reset."
+          : "Queued in Running Now! " + (copied ? "Prompt copied to clipboard — " : "Click Copy Prompt below — ") + "paste it into Antigravity chat to execute the full solve + verify + Draft PR flow.";
+        openSolveModal("Queued: " + (res.issue || issue), budgetNote, res.prompt || "");
+        showToast(res.message || "Queued & ready!", res.budgetAllowed === false ? "error" : "ok");
+        lastPipeHash = "";
         await refresh();
       } catch (err) {
-        showToast(err.message, "error");
+        const msg = /Unknown action/i.test(err.message)
+          ? "Old dashboard server is still running! Close the black command window and double-click start_dashboard.cmd to restart."
+          : err.message;
+        showToast(msg, "error");
+        if (/Unknown action/i.test(err.message)) {
+          $("stale-banner").style.display = "block";
+        }
       }
     }
 
@@ -636,6 +677,9 @@
       const running = p.running || [];
       const upcoming = p.upcoming || [];
       const completed = p.completed || [];
+      const pipeHash = JSON.stringify(p);
+      if (pipeHash === lastPipeHash) return;
+      lastPipeHash = pipeHash;
 
       $("pipe-run-count").textContent = running.length + " active";
       $("pipe-up-count").textContent = upcoming.length + " queued";
@@ -709,13 +753,6 @@
           '<span class="muted"> — open the <strong>Issue Pipeline</strong> tab for full details &amp; repo links.</span></div>');
       }
       $("ov-pipeline").innerHTML = ovParts.length ? ovParts.join("") : '<span class="muted" style="font-size:12.5px;">No issues yet.</span>';
-
-      document.querySelectorAll("[data-solve-issue]").forEach((btn) => {
-        btn.addEventListener("click", () => solveIssue(btn.dataset.solveIssue, btn.dataset.solveTitle || ""));
-      });
-      document.querySelectorAll("[data-unqueue]").forEach((btn) => {
-        btn.addEventListener("click", () => triggerAction("unqueue-running"));
-      });
     }
 
     function renderLearning() {
@@ -893,12 +930,37 @@
     async function refresh() {
       try {
         state = await apiGet("/api/state");
+        $("stale-banner").style.display = state?.serverVersion === EXPECTED_SERVER_VERSION ? "none" : "block";
         render();
       } catch (err) {
         $("status-pill").className = "pill danger";
         $("status-text").textContent = "OFFLINE";
       }
     }
+
+    // Event delegation so Solve/Unqueue/Remove/Upgrade/Run buttons never drop clicks during refresh
+    document.addEventListener("click", (ev) => {
+      const solveBtn = ev.target.closest("[data-solve-issue]");
+      if (solveBtn) {
+        ev.preventDefault();
+        solveIssue(solveBtn.dataset.solveIssue, solveBtn.dataset.solveTitle || "");
+        return;
+      }
+      if (ev.target.closest("[data-unqueue]")) {
+        ev.preventDefault();
+        lastPipeHash = "";
+        triggerAction("unqueue-running");
+      }
+    });
+    $("solve-modal-close").addEventListener("click", () => { $("solve-modal").style.display = "none"; });
+    $("solve-modal-done").addEventListener("click", () => { $("solve-modal").style.display = "none"; });
+    $("solve-modal-copy").addEventListener("click", async () => {
+      const ok = await copyText($("solve-modal-prompt").value);
+      showToast(ok ? "Solve prompt copied!" : "Select the text and press Ctrl+C", ok ? "ok" : "error");
+    });
+    $("solve-modal").addEventListener("click", (ev) => {
+      if (ev.target === $("solve-modal")) $("solve-modal").style.display = "none";
+    });
 
     // Tabs
     document.querySelectorAll(".tab").forEach((t) => {
@@ -931,8 +993,9 @@
     $("btn-refresh").addEventListener("click", refresh);
     $("btn-copy-prompt").addEventListener("click", async () => {
       if (!state?.runPrompt) return;
-      await navigator.clipboard.writeText(state.runPrompt);
-      showToast("Run prompt copied — paste it into Antigravity chat!", "ok");
+      const ok = await copyText(state.runPrompt);
+      openSolveModal("Full Agent Run Prompt", ok ? "Copied to clipboard — paste into Antigravity chat!" : "Select the text below and press Ctrl+C.", state.runPrompt);
+      showToast(ok ? "Run prompt copied — paste it into Antigravity chat!" : "Prompt opened — press Ctrl+C to copy", "ok");
     });
     $("btn-save-config").addEventListener("click", saveConfig);
     $("btn-toggle-raw").addEventListener("click", () => {
