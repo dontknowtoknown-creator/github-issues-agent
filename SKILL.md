@@ -161,7 +161,7 @@ Run each `git` and `gh` step as a **separate** command (never chain `gh` with `g
    gh repo fork <owner/repo> --remote --remote-name fork
    ```
    (If the fork already exists on your account, add/verify the `fork` remote URL.)
-4. Push the branch to your fork (`git push -u fork <branch-name>` — run with `BypassSandbox: true` only if sandbox blocks git push egress).
+4. Push the branch to your fork (`git push -u fork <branch-name>` — run with `BypassSandbox: true` only if sandbox blocks git push egress). If pushing via the GitHub REST API instead, **preserve the upstream file's exact LF/CRLF line endings** (never push accidental Windows CRLF diffs) and verify the PR diff shows only your intended lines.
 5. Open a **DRAFT** Pull Request (separate `gh` command):
    ```powershell
    gh pr create -R <owner/repo> --draft --base <defaultBranch> --head <yourUser>:<branch-name> --title "<concise title>" --body-file <pr-body.md>

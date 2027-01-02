@@ -1511,6 +1511,29 @@ function cmdAuditDiff(args) {
     if (LOCKFILE_REGEXES.some((r) => r.test(norm))) {
       warnings.push(`lockfile_modified:${norm}`);
     }
+    if (f.code !== "??") {
+      try {
+        const abs = path.join(repoDir, f.path);
+        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          const headBuf = execFileSync("git", ["show", `HEAD:${norm}`], {
+            cwd: repoDir,
+            windowsHide: true,
+            maxBuffer: 5 * 1024 * 1024,
+            stdio: ["ignore", "pipe", "ignore"],
+          });
+          const wtBuf = fs.readFileSync(abs);
+          const headHasCrlf = headBuf.includes(Buffer.from("\r\n"));
+          const wtHasCrlf = wtBuf.includes(Buffer.from("\r\n"));
+          if (!headHasCrlf && wtHasCrlf) {
+            blockers.push(`eol_mismatch:${norm} (HEAD=LF, worktree=CRLF)`);
+          } else if (headHasCrlf && !wtHasCrlf && wtBuf.includes(10)) {
+            warnings.push(`eol_mismatch:${norm} (HEAD=CRLF, worktree=LF)`);
+          }
+        }
+      } catch {
+        // Newly added/staged file or binary — skip EOL comparison.
+      }
+    }
     if (
       /(^|\/)(tests?|__tests__|specs?)(\/|$)|_test\.|\.test\.|\.spec\.|^test_/i.test(
         norm
