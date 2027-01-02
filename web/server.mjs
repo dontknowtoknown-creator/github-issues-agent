@@ -40,6 +40,21 @@ const HOST = "127.0.0.1";
 const PORT = Math.max(1024, Math.min(65535, parseInt(process.env.PORT || "4747", 10) || 4747));
 const CSRF_TOKEN = crypto.randomBytes(24).toString("hex");
 
+const buildIssueSolvePrompt = (cfg, issueObj) => {
+  const acct = cfg?.githubAccount ? String(cfg.githubAccount).trim() : "";
+  const acctLine = acct
+    ? `Always set $env:AGY_ACCOUNT = "${acct}" before every ${GH_CMD} call.`
+    : `Invoke ${GH_CMD} directly for GitHub reads/writes.`;
+  const issueKey = issueObj?.issue || "the next queued issue";
+  const issueUrl = issueObj?.url || issueObj?.issueUrl || "";
+  return [
+    `Solve ${issueKey}${issueUrl ? " (" + issueUrl + ")" : ""} using ${ROOT_DIR}\\SKILL.md and ${ROOT_DIR}\\references\\confidence-rubric.md.`,
+    `First run node "${SCRIPT_PATH}" checkpoint-show and continue directly from ${issueKey} (do NOT skip to a different issue).`,
+    acctLine,
+    `Never mix gh.cmd and git on the same shell line, check scan-policy + timeline (open/merged PRs) + memory-show first, clone shallowly into worktrees/, run tests inside the sandbox with a failing-before/passing-after reproduction test, run audit-diff (including EOL check), and open a Draft PR ONLY (--draft, Refs #<num>, transparent AI disclosure, preserve upstream LF line endings) if Stage 1 >= 80, Stage 2 >= 90, budget allows, and check-git-identity is valid. Finally record ledger + learn + auto-tune + cleanup + write report under ${RUNS_DIR}\\.`,
+  ].join(" ");
+};
+
 const RUN_PROMPT_BASE = (cfg) => {
   const acct = cfg?.githubAccount ? String(cfg.githubAccount).trim() : "";
   const acctLine = acct
@@ -731,6 +746,155 @@ async function handleAction(body) {
       jobState.child.kill("SIGTERM");
       pushLog(`Stop signal sent to ${jobState.action}.`, "warn");
       return { ok: true, message: `Stopping ${jobState.action}...` };
+    }
+    case "solve-issue": {
+      const cfg = readJsonSafe(CONFIG_PATH, {});
+      if (cfg.paused) {
+        throw new Error("Agent is paused. Click Resume before starting a solve.");
+      }
+      const cp = readJsonSafe(CHECKPOINT_PATH, {
+        version: 1,
+        active: false,
+        runId: null,
+        phase: "idle",
+        queryCursor: 0,
+        shortlist: [],
+        currentIssue: null,
+      });
+      const requested = String(body.issue || "").trim();
+      const shortlist = Array.isArray(cp.shortlist) ? [...cp.shortlist] : [];
+      let chosen = null;
+
+      if (!requested) {
+        // Global "Solve Next Issue": resume currentIssue if active, else pop #1 from shortlist
+        if (cp.active && cp.currentIssue?.issue) {
+          chosen = cp.currentIssue;
+        } else if (shortlist.length > 0) {
+          chosen = shortlist.shift();
+        } else {
+          throw new Error("Upcoming queue is empty. Click 'Scan Issues (Live)' first.");
+        }
+      } else {
+        // Specific issue requested
+        if (cp.currentIssue?.issue === requested) {
+          chosen = cp.currentIssue;
+        } else {
+          const idx = shortlist.findIndex(
+            (x) => (x.issue || `${x.ownerRepo}#${x.number}`) === requested
+          );
+          if (idx !== -1) {
+            chosen = shortlist.splice(idx, 1)[0];
+          } else {
+            const links = issueLinks(requested);
+            if (!links.ownerRepo) throw new Error(`Invalid issue key "${requested}".`);
+            chosen = {
+              issue: requested,
+              ownerRepo: links.ownerRepo,
+              number: links.number,
+              title: body.title || requested,
+              url: links.issueUrl,
+              labels: [],
+              commentsCount: 0,
+              warnings: [],
+            };
+          }
+          // Put any previously active issue back at front of shortlist so nothing is lost
+          if (cp.active && cp.currentIssue?.issue && cp.currentIssue.issue !== requested) {
+            shortlist.unshift({
+              issue: cp.currentIssue.issue,
+              ownerRepo: cp.currentIssue.ownerRepo || issueLinks(cp.currentIssue.issue).ownerRepo,
+              number: cp.currentIssue.number || issueLinks(cp.currentIssue.issue).number,
+              title: cp.currentIssue.title || cp.currentIssue.issue,
+              url: cp.currentIssue.url || issueLinks(cp.currentIssue.issue).issueUrl,
+              labels: cp.currentIssue.labels || [],
+              commentsCount: cp.currentIssue.commentsCount ?? 0,
+              warnings: [],
+            });
+          }
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const issueKey = chosen.issue || `${chosen.ownerRepo}#${chosen.number}`;
+      const links = issueLinks(issueKey);
+      const isAlreadySame = cp.active && cp.currentIssue?.issue === issueKey;
+      const nextCurrent = isAlreadySame
+        ? { ...cp.currentIssue, updatedAt: nowIso }
+        : {
+            issue: issueKey,
+            ownerRepo: chosen.ownerRepo || links.ownerRepo,
+            number: chosen.number || links.number,
+            title: chosen.title || issueKey,
+            url: chosen.url || chosen.issueUrl || links.issueUrl,
+            labels: chosen.labels || [],
+            commentsCount: chosen.commentsCount ?? 0,
+            worktree: null,
+            branch: null,
+            reproCmd: null,
+            reproConfirmedFailed: false,
+            stage1Score: null,
+            stage2Score: null,
+            prUrl: null,
+            notes: "Selected via dashboard Solve button — awaiting execution in Antigravity.",
+            updatedAt: nowIso,
+          };
+
+      const nextCp = {
+        ...cp,
+        active: true,
+        runId: cp.runId || nowIso.replace(/[-:TZ.]/g, "").slice(0, 15),
+        phase: isAlreadySame ? (cp.phase || "stage1_inspect") : "stage1_inspect",
+        shortlist,
+        currentIssue: nextCurrent,
+        updatedAt: nowIso,
+      };
+      writeJsonAtomic(CHECKPOINT_PATH, nextCp);
+      const prompt = buildIssueSolvePrompt(cfg, nextCurrent);
+      pushLog(`Queued ${issueKey} in Running Now — Solve Prompt ready!`, "accent");
+      const budget = runAgentCli(["check-budget"]);
+      if (!budget.allowed) {
+        pushLog(`Note: PR budget check says: ${(budget.reasons || []).join(" | ")}`, "warn");
+      }
+      return {
+        ok: true,
+        issue: issueKey,
+        prompt,
+        budgetAllowed: budget.allowed,
+        budgetReasons: budget.reasons || [],
+        message: budget.allowed
+          ? `Queued ${issueKey} & prepared its Solve Prompt (paste into Antigravity chat to run).`
+          : `Queued ${issueKey} in Running Now (PR budget currently blocked: ${(budget.reasons || []).join("; ")}).`,
+      };
+    }
+    case "unqueue-running": {
+      const cp = readJsonSafe(CHECKPOINT_PATH, {});
+      if (!cp.active || !cp.currentIssue?.issue) {
+        return { ok: true, message: "No active issue to move back." };
+      }
+      const ci = cp.currentIssue;
+      const links = issueLinks(ci.issue);
+      const shortlist = Array.isArray(cp.shortlist) ? [...cp.shortlist] : [];
+      shortlist.unshift({
+        issue: ci.issue,
+        ownerRepo: ci.ownerRepo || links.ownerRepo,
+        number: ci.number || links.number,
+        title: ci.title || ci.issue,
+        url: ci.url || links.issueUrl,
+        labels: ci.labels || [],
+        commentsCount: ci.commentsCount ?? 0,
+        warnings: [],
+      });
+      const nextCp = {
+        ...cp,
+        active: shortlist.length > 0,
+        phase: shortlist.length > 0 ? "stage1_inspect" : "idle",
+        shortlist,
+        currentIssue: null,
+        updatedAt: new Date().toISOString(),
+      };
+      writeJsonAtomic(CHECKPOINT_PATH, nextCp);
+      pushLog(`Moved ${ci.issue} back to Upcoming Queue.`);
+      return { ok: true, message: `Moved ${ci.issue} back to Upcoming Queue.` };
     }
     default:
       throw new Error(`Unknown action: "${action}"`);
